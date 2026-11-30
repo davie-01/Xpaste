@@ -97,7 +97,7 @@ struct FocusFreeRoot<Content: View>: View {
 /// 设置、引导这类普通窗口。应用菜单里没有“窗口”菜单，⌘W 在这里处理。
 final class StandardWindow: NSWindow {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, event.charactersIgnoringModifiers == "w" {
+        if event.shortcutFlags == .command, event.charactersIgnoringModifiers == "w" {
             performClose(nil)
             return true
         }

@@ -527,7 +527,7 @@ final class FilterPanel {
     /// 返回 true 表示按键已处理（吞掉）。带 ⌘ 的组合键照常往下走（⌘F 再按一次收起浮层）。
     private func handleKey(_ event: NSEvent) -> Bool {
         guard isVisible else { return false }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.shortcutFlags
         if flags.contains(.command) { return false }
         switch Int(event.keyCode) {
         case 53: // Esc 交给面板：先收起浮层

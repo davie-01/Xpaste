@@ -17,7 +17,7 @@ enum PreviewContent {
     /// 网页预览。`notice` 不为空时不加载网页，只显示这句说明（预览被关掉，或者是内网地址）。
     /// `openTitle` 是底栏右侧按钮的标题，`size` 是浮层尺寸。
     case link(URL, notice: String?, openTitle: String, size: NSSize)
-    /// 单个文件用系统的快速查看；多个文件只显示叠放的文稿图标。
+    /// 单个能读的文件用系统的快速查看；多个文件，或单个文件找不到、没有权限时显示文件列表（`FileListPreview`）。
     /// `recordedBytes`：复制时记下的大小，文件都不在了时显示它。
     case files([URL], recordedBytes: Int64?, size: NSSize)
     /// 内容读不出来。
@@ -65,6 +65,8 @@ final class PreviewPopover: NSObject {
     /// 顶栏的分享按钮，参数是按钮本身，供分享菜单定位。
     var onShare: ((NSView) -> Void)?
     var onEdit: (() -> Void)?
+    /// 文件列表里双击了一行：在 Finder 中选中这个文件。
+    var onRevealFile: ((URL) -> Void)?
 
     private var popover = NSPopover()
     private var controller = PreviewViewController()
@@ -127,6 +129,12 @@ final class PreviewPopover: NSObject {
         controller.onFooterAction = { [weak self] in self?.onFooterAction?() }
         controller.onShare = { [weak self] in self?.onShare?($0) }
         controller.onEdit = { [weak self] in self?.onEdit?() }
+        controller.onRevealFile = { [weak self] in self?.onRevealFile?($0) }
+        // 单个文件查到没有权限后从快速查看换成列表，浮层跟着换尺寸。
+        controller.onResize = { [weak self] size in
+            guard let self, self.isDisplayed, self.popover.contentSize != size else { return }
+            self.popover.contentSize = size
+        }
         popover.contentViewController = controller
         self.controller = controller
     }
@@ -195,7 +203,7 @@ final class PreviewPopover: NSObject {
                 // 不看按键来自哪个窗口：浮层不在前台的应用里，点进网页后按键事件仍记在面板名下。
                 if self.controller.webViewHasFocus, event.keyCode != 53 { return false }
                 // ⌘C、⌘A 先看预览里有没有文字选区要用；没有的话 ⌘C 是复制整个条目。
-                let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                let flags = event.shortcutFlags
                 if flags == .command, let character = event.charactersIgnoringModifiers?.lowercased(), ["c", "a"].contains(character) {
                     if self.controller.handleLiveTextCommand(character) { return true }
                     // 浮层有焦点时（点过文本预览里的文字）走正常派发，交给里面的文本视图。
@@ -277,7 +285,7 @@ private final class PreviewRootView: NSView {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         // 后台应用没有“编辑”菜单，选中文字（包括图片里的实况文本）后的 ⌘C、⌘A 要自己转发。
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.shortcutFlags
         if flags == .command, window?.isKeyWindow == true {
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "c": return NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: self)
@@ -329,6 +337,8 @@ private final class PreviewViewController: NSViewController {
     var onFooterAction: (() -> Void)?
     var onShare: ((NSView) -> Void)?
     var onEdit: (() -> Void)?
+    var onRevealFile: ((URL) -> Void)?
+    var onResize: ((NSSize) -> Void)?
 
     private let closeButton = PreviewViewController.iconButton("xmark.circle.fill", pointSize: 13, label: String(localized: "关闭"))
     private let titleLabel = NSTextField(labelWithString: "")
@@ -376,8 +386,7 @@ private final class PreviewViewController: NSViewController {
     private var quickLook: QLPreviewView?
     private var fileCheckTask: Task<Void, Never>?
     private let spinner = NSProgressIndicator()
-    private let fileIconBack = NSImageView()
-    private let fileIcon = NSImageView()
+    private var fileList: FileListView?
     private let footerButton = PreviewButton(title: "", target: nil, action: nil)
     private var footerHeight = PanelMetrics.previewFooterHeight
 
@@ -423,7 +432,6 @@ private final class PreviewViewController: NSViewController {
         spinner.style = .spinning
         spinner.controlSize = .regular
         spinner.isDisplayedWhenStopped = false
-        for icon in [fileIconBack, fileIcon] { icon.imageScaling = .scaleProportionallyUpOrDown }
 
         // 很淡的胶囊底，系统的玻璃按钮样式在这里太亮。
         editButton.isBordered = false
@@ -496,7 +504,7 @@ private final class PreviewViewController: NSViewController {
 
         footerLabel.lineBreakMode = .byTruncatingTail
 
-        for sub in [closeButton, titleLabel, pinButton, shareButton, editButton, scrollView, colorView, checkerboard, imageScroll, fileIconBack, fileIcon,
+        for sub in [closeButton, titleLabel, pinButton, shareButton, editButton, scrollView, colorView, checkerboard, imageScroll,
                     spinner, unavailableTitle, unavailableDetail, footerLabel, footerButton] {
             root.addSubview(sub)
         }
@@ -534,14 +542,9 @@ private final class PreviewViewController: NSViewController {
                              height: bounds.height - m.previewHeaderHeight - footerHeight)
         webView?.frame = content
         quickLook?.frame = content
+        fileList?.frame = content
         spinner.sizeToFit()
         spinner.frame.origin = NSPoint(x: content.midX - spinner.frame.width / 2, y: content.midY - spinner.frame.height / 2)
-        // 文件读不了时图标和说明一起显示：图标小一点、往上移，文字在下面（L114 真机：原来文字压在图标上）。
-        let withNotice = !unavailableTitle.isHidden && !fileIcon.isHidden
-        let iconSide: CGFloat = withNotice ? 128 : fileIconBack.isHidden ? 256 : 160
-        let iconTop = withNotice ? content.midY - iconSide - 8 : content.midY - iconSide / 2
-        fileIcon.frame = NSRect(x: content.midX - iconSide / 2, y: iconTop, width: iconSide, height: iconSide)
-        fileIconBack.frame = fileIcon.frame.offsetBy(dx: -8, dy: 8)
         scrollView.frame = content
         colorView.frame = content
         checkerboard.frame = content
@@ -553,7 +556,7 @@ private final class PreviewViewController: NSViewController {
             liveText.frame = imageView.bounds
         }
         colorLabel.frame = NSRect(x: 0, y: (content.height - 27) / 2, width: content.width, height: 27)
-        let textTop = withNotice ? content.midY + 16 : content.midY - 24
+        let textTop = content.midY - 24
         unavailableTitle.frame = NSRect(x: content.minX, y: textTop, width: content.width, height: 20)
         unavailableDetail.frame = NSRect(x: content.minX, y: textTop + 26, width: content.width, height: 18)
         footerLabel.frame = NSRect(x: 11, y: footerTop + (footerButton.isHidden || twoLines ? 10 : 14), width: labelWidth, height: twoLines ? 34 : 18)
@@ -585,8 +588,7 @@ private final class PreviewViewController: NSViewController {
         unavailableDetail.stringValue = Self.unavailableDetailText
         colorFill = nil
         releaseHeavyViews()
-        fileIcon.isHidden = true
-        fileIconBack.isHidden = true
+        fileList?.isHidden = true
         footerButton.isHidden = true
         editButton.isHidden = false
         shareButton.isEnabled = true
@@ -660,27 +662,16 @@ private final class PreviewViewController: NSViewController {
             footerButton.title = String(localized: "在 Finder 中显示")
             let existing = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
             shareButton.isEnabled = !existing.isEmpty
-            // 目录不算大小；文件都不在了就显示复制时记下的大小（原版如此，L13），旧条目没记就只显示路径。
-            let bytes = existing.compactMap { try? $0.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) }
-                .filter { $0.isRegularFile == true }.compactMap(\.fileSize)
-            let total = bytes.isEmpty ? (existing.isEmpty ? recordedBytes : nil) : Int64(bytes.reduce(0, +))
-            let size = total.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
-            let name = urls.count > 1 ? String(localized: "多个文件") : urls[0].path
-            footerLabel.maximumNumberOfLines = 2
-            footerLabel.lineBreakMode = .byWordWrapping
-            footerLabel.attributedStringValue = PreviewText.footer([(nil, name)] + (size.map { [(nil, $0)] } ?? []))
-            if urls.count > 1 {
-                let stack = NSWorkspace.shared.icon(for: .data)
-                fileIcon.image = stack
-                fileIconBack.image = stack
-                fileIcon.isHidden = false
-                fileIconBack.isHidden = false
-            } else if existing.isEmpty {
-                // 文件已经不在了：和原版一样只显示这种类型的图标。
-                fileIcon.image = NSWorkspace.shared.icon(for: UTType(filenameExtension: urls[0].pathExtension) ?? .data)
-                fileIcon.isHidden = false
+            if FileListPreview.usesQuickLook(urls) {
+                // 单个能找到的文件：底栏是路径和大小，内容交给快速查看；没有权限时再换成列表。
+                let bytes = (try? urls[0].resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])).flatMap { $0.isRegularFile == true ? $0.fileSize : nil }
+                let size = bytes.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) }
+                footerLabel.maximumNumberOfLines = 2
+                footerLabel.lineBreakMode = .byWordWrapping
+                footerLabel.attributedStringValue = PreviewText.footer([(nil, urls[0].path)] + (size.map { [(nil, $0)] } ?? []))
+                showFileWhenReadable(urls[0], recordedBytes: recordedBytes)
             } else {
-                showFileWhenReadable(urls[0])
+                showFileList(urls, recordedBytes: recordedBytes)
             }
         case .unavailable:
             unavailableTitle.isHidden = false
@@ -808,7 +799,7 @@ private final class PreviewViewController: NSViewController {
 
     /// 先确认能读再交给快速查看：没有文件夹权限时快速查看只显示英文的 “Unable to read this file.”（L114）。
     /// 真正打开一次才会触发系统的授权询问，可能阻塞，放在后台；期间换了内容就丢弃结果。
-    private func showFileWhenReadable(_ url: URL) {
+    private func showFileWhenReadable(_ url: URL, recordedBytes: Int64?) {
         fileCheckTask?.cancel()
         spinner.startAnimation(nil)
         fileCheckTask = Task { [weak self] in
@@ -816,18 +807,59 @@ private final class PreviewViewController: NSViewController {
             guard !Task.isCancelled, let self else { return }
             self.fileCheckTask = nil
             self.spinner.stopAnimation(nil)
-            if access.denied.isEmpty {
+            if access.isUsable {
                 self.showQuickLook(url)
             } else {
-                let folder = FileManager.default.displayName(atPath: FileAccess.protectedFolder(containing: url).path)
-                self.fileIcon.image = NSWorkspace.shared.icon(for: UTType(filenameExtension: url.pathExtension) ?? .data)
-                self.fileIcon.isHidden = false
-                self.unavailableTitle.stringValue = String(localized: "无法访问这个文件")
-                self.unavailableDetail.stringValue = String(localized: "XPaste 没有访问“\(folder)”的权限，可在“系统设置 › 隐私与安全性 › 文件与文件夹”中允许。")
-                self.unavailableTitle.isHidden = false
-                self.unavailableDetail.isHidden = false
+                // 读不了（没有权限、刚被删掉或读取出错）就和多个文件一样显示列表，说明原因（用户决定，2026-11-30）。
+                self.showFileList([url], recordedBytes: recordedBytes, access: access)
+                self.onResize?(FileListPreview.popoverSize(for: [url], screenSize: (self.view.window?.screen ?? NSScreen.main)?.frame.size ?? NSSize(width: 1800, height: 1169)))
             }
             self.view.needsLayout = true
+        }
+    }
+
+    /// 文件列表。找不到的文件当场标出；没有权限、读取出错要真正打开一次才知道，在后台查完再更新（可能触发系统的授权询问）。
+    /// `access` 已经查过时直接用，不再查。
+    private func showFileList(_ urls: [URL], recordedBytes: Int64?, access: FileAccess.Result? = nil) {
+        let list: FileListView
+        if let fileList {
+            list = fileList
+        } else {
+            list = FileListView(frame: .zero)
+            list.onReveal = { [weak self] in self?.onRevealFile?($0) }
+            view.addSubview(list, positioned: .below, relativeTo: spinner)
+            fileList = list
+        }
+        list.isHidden = false
+        var rows = FileListPreview.rows(for: urls)
+        if let access { Self.apply(access, to: &rows) }
+        list.show(rows)
+        footerLabel.maximumNumberOfLines = 1
+        footerLabel.lineBreakMode = .byTruncatingTail
+        footerLabel.attributedStringValue = FileListPreview.footer(rows, recordedBytes: recordedBytes)
+        view.needsLayout = true
+        guard access == nil else { return }
+        let present = rows.filter { $0.status != .missing }.map(\.url)
+        guard !present.isEmpty else { return }
+        fileCheckTask?.cancel()
+        fileCheckTask = Task { [weak self] in
+            let access = await FileAccess.check(present)
+            guard !Task.isCancelled, let self, let list = self.fileList, !list.isHidden else { return }
+            self.fileCheckTask = nil
+            var rows = list.rows
+            Self.apply(access, to: &rows)
+            list.update(statuses: Dictionary(rows.map { ($0.url, $0.status) }, uniquingKeysWith: { first, _ in first }))
+            self.footerLabel.attributedStringValue = FileListPreview.footer(list.rows, recordedBytes: recordedBytes)
+        }
+    }
+
+    private static func apply(_ access: FileAccess.Result, to rows: inout [FileListPreview.Row]) {
+        let missing = Set(access.missing), denied = Set(access.denied), unreadable = Set(access.unreadable)
+        for index in rows.indices {
+            let url = rows[index].url
+            if missing.contains(url) { rows[index].status = .missing }
+            else if denied.contains(url) { rows[index].status = .denied }
+            else if unreadable.contains(url) { rows[index].status = .unreadable }
         }
     }
 

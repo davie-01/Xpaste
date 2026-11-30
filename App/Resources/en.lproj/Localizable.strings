@@ -372,3 +372,16 @@
 "完全磁盘访问（可选）" = "Full Disk Access (Optional)";
 "已允许" = "Allowed";
 "未允许" = "Not Allowed";
+
+/* 文件列表预览 */
+"%lld 个找不到" = "%lld not found";
+"%lld 个无权访问" = "%lld without access";
+"%lld 个无法读取" = "%lld unreadable";
+"还有 %lld 个文件未列出" = "%lld more files not shown";
+"位于" = "In";
+"文件夹" = "Folder";
+"找不到" = "Not Found";
+"无权访问" = "No Access";
+"无法读取" = "Unreadable";
+"可能已移动、重命名或删除" = "It may have been moved, renamed or deleted";
+"XPaste 没有访问“%@”的权限" = "XPaste doesn’t have access to “%@”";

@@ -16,7 +16,7 @@ class ClipPanel: NSPanel {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if onNavigationKey?(event) == true { return true }
         if super.performKeyEquivalent(with: event) { return true }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.shortcutFlags
         if flags == .command, event.keyCode == 3, let onCommandF {
             onCommandF()
             return true
@@ -891,6 +891,9 @@ final class PanelController: NSObject {
             guard let self, let index = self.selectedIndex else { return }
             let clip = self.visibleClips[index]
             clip.kind == .file ? self.revealInFinder(clip) : self.open(clip)
+        }
+        preview.onRevealFile = { [weak self] url in
+            self?.hide(completion: { NSWorkspace.shared.activateFileViewerSelecting([url]) })
         }
         preview.onShare = { [weak self] in self?.showSharePicker(from: $0) }
         preview.onEdit = { [weak self] in self?.editSelection() }
@@ -1987,7 +1990,10 @@ final class PanelController: NSObject {
         case .file:
             let urls = clip.filePaths.map { URL(fileURLWithPath: $0) }
             guard !urls.isEmpty else { return .unavailable }
-            return .files(urls, recordedBytes: clip.fileBytes, size: PanelMetrics.previewLargeSize(screenSize: previewScreenSize))
+            // 单个能找到的文件交给快速查看，用大浮层；其余显示文件列表，浮层按行数定高。
+            let size = FileListPreview.usesQuickLook(urls) ? PanelMetrics.previewLargeSize(screenSize: previewScreenSize)
+                : FileListPreview.popoverSize(for: urls, screenSize: previewScreenSize)
+            return .files(urls, recordedBytes: clip.fileBytes, size: size)
         case .unknown:
             return .unavailable
         }
@@ -2587,7 +2593,7 @@ final class PanelController: NSObject {
         let keyboard = preferences.keyboardSettings
         let plainModifier = keyboard.plainText.flags
         // 方向键自带 numericPad 和 function 标志，比较修饰键前先去掉。
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.numericPad, .function])
+        let flags = event.shortcutFlags.subtracting([.numericPad, .function])
         if let digit = event.charactersIgnoringModifiers.flatMap({ Int($0) }) ?? Self.digit(forKeyCode: event.keyCode),
            (1...9).contains(digit), flags == keyboard.quickPaste.flags || flags == keyboard.quickPaste.flags.union(plainModifier) {
             if digit <= visibleClips.count { paste([visibleClips[digit - 1]], plainText: flags.contains(plainModifier)) }
@@ -2678,7 +2684,7 @@ final class PanelController: NSObject {
 
     /// 不带 ⌘、⌃ 的可见字符：会转去搜索框，不依赖列表。
     private static func isTyping(_ event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.shortcutFlags
         guard flags.isDisjoint(with: [.command, .control]), let chars = event.characters, !chars.isEmpty else { return false }
         return chars.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) && !(0xF700...0xF8FF).contains($0.value) && $0 != " " }
     }
@@ -2767,7 +2773,7 @@ extension PanelController {
     static let dragThreshold: CGFloat = 3
 
     fileprivate func cardMouseDown(_ event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.shortcutFlags
         // ⌃ 点按是右键菜单，交给集合视图。
         guard !flags.contains(.control) else { return false }
         // 先拿焦点：正在重命名的话这一下会提交，列表可能随之变化，所以之后再找按到的卡片。
@@ -2811,7 +2817,7 @@ extension PanelController {
         cardPress = nil
         defer { cardGestureDidEnd() }
         if press.collapsesOnClick { changeSelection(lead: press.clipID, ids: [press.clipID]) }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.shortcutFlags
         let releasedID = collectionView.indexPathForItem(at: collectionView.convert(event.locationInWindow, from: nil))
             .flatMap { visibleClips.indices.contains($0.item) ? visibleClips[$0.item].id : nil }
         guard releasedID == press.clipID, flags.isDisjoint(with: [.command, .shift]) else {
@@ -3338,6 +3344,7 @@ extension PanelController {
     func debugDeleteAnchorOffset(_ indexes: ClosedRange<Int>) -> CGFloat? { deleteAnchorOffset(for: Array(indexes)) }
 
     var debugPreviewClipID: ClipSummary.ID? { preview.isShown ? preview.clipID : nil }
+    var debugIsSearching: Bool { toolbar.isSearching }
     var debugPreviewAwaitsImage: Bool { preview.awaitsImage }
     var debugPreviewShowsImage: Bool { preview.showsImage }
     var debugPreviewText: NSAttributedString? { preview.shownText }

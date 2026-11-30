@@ -295,6 +295,13 @@ enum SelfTest {
             panel.debugPress(keyCode: 49, characters: " ")
             await panel.debugSettle()
             check("再按空格关闭预览", panel.debugPreviewClipID == nil && panel.isVisible)
+            // 开着大写锁定时空格照样开关预览，不转去搜索框（用户反馈，2026-11-30）。
+            panel.debugPress(keyCode: 49, characters: " ", modifiers: .capsLock)
+            await panel.debugSettle()
+            let capsOpened = panel.debugPreviewClipID != nil && !panel.debugIsSearching
+            panel.debugPress(keyCode: 49, characters: " ", modifiers: .capsLock)
+            await panel.debugSettle()
+            check("开着大写锁定时空格照样开关预览", capsOpened && panel.debugPreviewClipID == nil && !panel.debugIsSearching)
             panel.debugPress(keyCode: 49, characters: " ")
             await panel.debugSettle()
             panel.hide()
@@ -326,11 +333,13 @@ enum SelfTest {
                 if let shots { panel.debugSnapshot(to: shots, name: "preview-\(shotIndex)"); shotIndex += 1 }
                 return panel.debugPreviewSize
             }
-            let previewCases: [(String, ClipSnapshot)] = [
-                ("单个文件", fileClip([note])),
-                ("已不存在的文件", fileClip([directory.appendingPathComponent("gone.pdf")])),
-                ("多个文件", fileClip([note, directory.appendingPathComponent("gone.pdf")])),
-                ("内网链接", ClipSnapshot(items: [ClipItemSnapshot(representations: [ClipRepresentation(type: ClipType.plainText, data: Data("http://192.168.1.1/admin".utf8))])])),
+            // 第三项不为空的是文件列表预览，浮层按这些文件量；其余是大浮层。
+            let gone = directory.appendingPathComponent("gone.pdf")
+            let previewCases: [(String, ClipSnapshot, [URL]?)] = [
+                ("单个文件", fileClip([note]), nil),
+                ("已不存在的文件", fileClip([gone]), [gone]),
+                ("多个文件", fileClip([note, gone]), [note, gone]),
+                ("内网链接", ClipSnapshot(items: [ClipItemSnapshot(representations: [ClipRepresentation(type: ClipType.plainText, data: Data("http://192.168.1.1/admin".utf8))])]), nil),
             ]
             // 三种链接卡片：有配图、只有站点图标、什么都没取到。
             for (url, metadata) in [
@@ -344,9 +353,11 @@ enum SelfTest {
             let linkCards = try store.clips(matching: ClipQuery(text: "example.com"), limit: 5)
             check("链接卡片的标题和配图类型已写入", linkCards.map(\.linkImage) == [.none, .icon, .image] && linkCards[1].linkTitle == "Icon Only")
 
-            for (name, snapshot) in previewCases {
+            for (name, snapshot, listed) in previewCases {
                 let size = try await previewSize(of: snapshot)
-                check("\(name)的预览是大浮层", size == large, "\(size.map { "\($0)" } ?? "未打开")，应为 \(large)")
+                let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+                let expected = listed.map { FileListPreview.popoverSize(for: $0, screenSize: screen?.frame.size ?? NSSize(width: 1800, height: 1169)) } ?? large
+                check("\(name)的预览尺寸（\(listed == nil ? "大浮层" : "文件列表")）", size == expected, "\(size.map { "\($0)" } ?? "未打开")，应为 \(expected)")
             }
 
             // 3b. 图片预览：按空格时先按记录的像素数摆好浮层，原图在后台读出、解码后再放进来，不在主线程上读（L09）
@@ -484,6 +495,12 @@ enum SelfTest {
             let filesTime = ContinuousClock.now - filesStart
             check("1 万个文件的条目：面板显示和卡片的辅助功能名称在 0.5 秒内", filesCard?.label.hasPrefix("10,000 个文件") == true && filesTime < .milliseconds(500),
                   "\(filesTime) \(filesCard?.label.prefix(30) ?? "")")
+            // 文件列表只建前 200 行，1 万个文件的预览也要很快打开。
+            let filesPreviewStart = ContinuousClock.now
+            panel.debugPress(keyCode: 49, characters: " ")
+            await panel.debugSettle()
+            let filesPreviewTime = ContinuousClock.now - filesPreviewStart
+            check("1 万个文件的预览在 0.5 秒内打开", panel.debugPreviewClipID == manyFiles.id && filesPreviewTime < .milliseconds(500), "\(filesPreviewTime)")
             panel.hide()
             try store.removeFromHistory(ids: [manyFiles.id])
 

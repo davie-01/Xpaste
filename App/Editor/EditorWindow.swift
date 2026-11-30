@@ -449,7 +449,7 @@ final class EditorController: NSObject {
     // MARK: 格式
 
     private func handleCommand(_ event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.shortcutFlags
         guard flags == .command else { return false }
         switch Int(event.keyCode) {
         case 1: finish(save: true) // ⌘S；原版 ⌘Return 不起作用，这里也不做（L26）

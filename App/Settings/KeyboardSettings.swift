@@ -168,3 +168,11 @@ enum ShortcutValidation {
         return false
     }
 }
+
+extension NSEvent {
+    /// 比较快捷键用的修饰键：去掉大写锁定。开着大写锁定时 `modifierFlags` 带 `.capsLock`，
+    /// 直接拿来和 `.command`、空集合比较会全部落空（空格不再预览而是开始搜索，⌘C 不再复制，用户反馈 2026-11-30）。
+    var shortcutFlags: NSEvent.ModifierFlags {
+        modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
+    }
+}
