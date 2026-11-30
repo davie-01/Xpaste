@@ -150,6 +150,11 @@ final class FileListView: NSScrollView {
                                                  attributes: [.font: FileListPreview.trailingFont, .foregroundColor: NSColor.tertiaryLabelColor])
             line.append(NSAttributedString(string: FileListPreview.displayPath(commonDirectory),
                                            attributes: [.font: FileListPreview.trailingFont, .foregroundColor: NSColor.secondaryLabelColor]))
+            // 带格式的文字按自己的段落样式排，标签上的 lineBreakMode 不起作用，省略方式要写进文字里（用户真机，2026-11-30）。
+            // 省略整行的中间：开头的“位于”和路径结尾都留着。
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineBreakMode = .byTruncatingMiddle
+            line.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: line.length))
             header.attributedStringValue = line
             header.toolTip = commonDirectory.path
         }
