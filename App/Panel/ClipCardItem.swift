@@ -132,6 +132,11 @@ final class ClipCardItem: NSCollectionViewItem {
         return [component]
     }
 
+    #if DEBUG
+    /// 自检用：标题栏当前的底色（十六进制）。
+    var debugHeaderHex: String? { header.layer?.backgroundColor.flatMap(NSColor.init(cgColor:))?.hexString }
+    #endif
+
     override var isSelected: Bool {
         didSet {
             view.layer?.borderWidth = isSelected ? PanelMetrics.selectionBorderWidth : 0

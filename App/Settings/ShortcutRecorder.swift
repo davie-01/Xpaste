@@ -42,6 +42,8 @@ final class ShortcutRecorderView: NSView {
         setAccessibilityRole(.button)
         clearButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: String(localized: "清除快捷键"))
         clearButton.isBordered = false
+        clearButton.refusesFirstResponder = true
+        clearButton.focusRingType = .none
         clearButton.imageScaling = .scaleProportionallyDown
         clearButton.target = self
         clearButton.action = #selector(clear)

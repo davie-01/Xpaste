@@ -846,6 +846,8 @@ final class PanelController: NSObject {
         toolbar.pinboardMenu = { [weak self] in self?.menu(for: $0) }
         toolbar.onEndEditing = { [weak self] in
             guard let self else { return }
+            // 名称输入结束（确认已在 onCreatePinboard 里用掉；取消则不固定任何条目）。
+            self.pendingPinIDs = nil
             self.panel.makeFirstResponder(self.collectionView)
         }
         content.addSubview(toolbar)
@@ -1829,6 +1831,8 @@ final class PanelController: NSObject {
     }
 
     private var sharePicker: NSSharingServicePicker?
+    /// 从卡片菜单点“创建 Pinboard...”时要放进新 Pinboard 的条目；输入名称结束（确认或取消）就清空。
+    private var pendingPinIDs: [Int64]?
 
     /// 各 Pinboard 加“创建 Pinboard...”。右键菜单的“固定”子菜单和预览顶栏的固定按钮共用。
     private func pinMenu(for clips: [ClipSummary], includesUnpin: Bool = true) -> NSMenu {
@@ -1841,9 +1845,13 @@ final class PanelController: NSObject {
             menu.addItem(item)
         }
         if !menu.items.isEmpty { menu.addItem(.separator()) }
+        // 从卡片菜单（或预览的固定按钮）新建：建好后把这几条放进去，留在当前视图（用户决定，2026-12-14）。
+        // 条目在这里记下，输入名称期间选中变了也不影响。
+        let ids = clips.map(\.id)
         menu.addItem(ClosureMenuItem(String(localized: "创建 Pinboard...")) { [weak self] in
-            self?.preview.close()
-            self?.toolbar.beginCreatingPinboard()
+            guard let self else { return }
+            self.preview.close()
+            if self.toolbar.startCreatingPinboard() { self.pendingPinIDs = ids }
         })
         if includesUnpin, clips.contains(where: { $0.listID != nil }) {
             menu.addItem(.separator())
@@ -2208,7 +2216,22 @@ final class PanelController: NSObject {
         } catch {
             Log.storage.error("更新 Pinboard 失败: \(String(describing: error))")
         }
+        let oldColor = pinboards.first { $0.id == board.id }?.colorHex
         reloadPinboards()
+        if pinboards.first(where: { $0.id == board.id })?.colorHex != oldColor { refreshCards(in: board.id) }
+    }
+
+    /// 卡片顶部的 Pinboard 颜色是配置卡片时取的，条目本身没变，增量刷新不会重配。改了颜色后把已生成、属于这个 Pinboard 的卡片按新颜色重配；
+    /// 还没生成的卡片显示时自然取新颜色。重配会重建卡片，之后按当前选中重新标一遍。
+    private func refreshCards(in boardID: Pinboard.ID) {
+        let paths = collectionView.visibleItems().compactMap { item -> IndexPath? in
+            guard let path = collectionView.indexPath(for: item), visibleClips.indices.contains(path.item),
+                  visibleClips[path.item].listID == boardID else { return nil }
+            return path
+        }
+        guard !paths.isEmpty else { return }
+        collectionView.reloadItems(at: Set(paths))
+        applySelection(scroll: false)
     }
 
     private func confirmDelete(_ board: Pinboard) {
@@ -2266,15 +2289,19 @@ final class PanelController: NSObject {
 
     /// Pinboard 的八种颜色，按原版菜单里色块的顺序（红、橙、黄、绿、蓝、紫、粉、灰），色值从原版取的（M5 第 6 步）。
     static let pinboardColors = ["#FF534C", "#FF9935", "#FAB700", "#29D060", "#009BFF", "#E053F3", "#FF4B66", "#9E9EA3"]
-    /// 新建时依次使用的颜色：原版第一个是黄、第二个是蓝，其余顺序没量到。
-    private static let newPinboardColors = ["#FAB700", "#009BFF", "#29D060", "#FF534C", "#FF9935", "#E053F3", "#FF4B66", "#9E9EA3"]
+    /// 新建时的颜色：照原版，在八种颜色里随机取一个（0–7 的随机索引），不按已有个数依次轮换（用户核对原版，2026-12-14）。
+    private static func randomPinboardColor() -> String { pinboardColors[Int.random(in: pinboardColors.indices)] }
 
+    /// 工具栏“+”、⇧⌘N 新建的是空 Pinboard，建好后切过去；从卡片菜单新建的（`pendingPinIDs`）在同一个事务里放进那几条，
+    /// 留在当前视图，卡片标题栏换成新 Pinboard 的颜色。
     private func createPinboard(named name: String) {
+        let pinning = pendingPinIDs
+        pendingPinIDs = nil
         do {
-            let color = Self.newPinboardColors[pinboards.count % Self.newPinboardColors.count]
-            let board = try store.createPinboard(name: name, colorHex: color)
+            let color = Self.randomPinboardColor()
+            let board = try store.createPinboard(name: name, colorHex: color, pinning: pinning ?? [])
             reloadPinboards()
-            select(scope: .pinboard(board.id))
+            if pinning == nil { select(scope: .pinboard(board.id)) } else { reload(selectFirst: false) }
         } catch {
             Log.storage.error("创建 Pinboard 失败: \(String(describing: error))")
         }
@@ -3349,6 +3376,34 @@ extension PanelController {
     var debugPreviewShowsImage: Bool { preview.showsImage }
     var debugPreviewText: NSAttributedString? { preview.shownText }
     #if DEBUG
+    func debugRandomPinboardColor() -> String { Self.randomPinboardColor() }
+    /// 对当前选中的卡片点“固定 ▸ 创建 Pinboard...”（走菜单项本身的处理）。
+    func debugCreatePinboardFromMenu() -> Bool {
+        let menu = pinMenu(for: selectedClips)
+        guard let index = menu.items.firstIndex(where: { $0.title == String(localized: "创建 Pinboard...") }) else { return false }
+        menu.performActionForItem(at: index)
+        return toolbar.debugIsEditingName
+    }
+    /// 走一遍菜单色块点下去的路径，把 Pinboard 改成 `hex`。
+    func debugSetPinboardColor(_ id: Pinboard.ID, hex: String) {
+        guard var board = pinboards.first(where: { $0.id == id }) else { return }
+        board.colorHex = hex
+        update(board)
+    }
+    /// 第 index 张卡片当前标题栏的颜色；卡片还没生成时为 nil。
+    func debugCardHeaderHex(_ index: Int) -> String? {
+        (collectionView.item(at: IndexPath(item: index, section: 0)) as? ClipCardItem)?.debugHeaderHex
+    }
+    /// Pinboard 菜单里的色块按钮：个数，以及是否都不接收焦点、不画焦点环。
+    func debugSwatchFocus(_ id: Pinboard.ID) -> (count: Int, noFocus: Bool) {
+        guard let board = pinboards.first(where: { $0.id == id }),
+              let row = menu(for: board).items.compactMap({ $0.view as? ColorSwatchRow }).first else { return (0, false) }
+        let buttons = row.subviews.compactMap { $0 as? NSButton }
+        return (buttons.count, buttons.allSatisfy { $0.refusesFirstResponder && $0.focusRingType == .none && !$0.acceptsFirstResponder })
+    }
+    #endif
+
+    #if DEBUG
     // 预览浮层的这几个接口只在 Debug 里有（测量用的 Profile 构建只定义 BENCH）。
     var debugPreviewTextScrollY: CGFloat? { preview.debugTextScrollY }
     var debugPreviewTextScrollerValue: Float? { preview.debugTextScrollerValue }
@@ -3546,6 +3601,9 @@ final class ColorSwatchRow: NSView {
             }
             let button = ClosureButton(image: image) { onPick(hex) }
             button.isBordered = false
+            // 菜单弹出时系统会把自定义视图里第一个能接收焦点的控件设为焦点，第一个色块外面就多一圈焦点环（用户截图）。
+            button.refusesFirstResponder = true
+            button.focusRingType = .none
             button.frame = NSRect(x: inset + CGFloat(index) * (size + gap), y: 6, width: size, height: size)
             button.setAccessibilityLabel(index < Self.names.count ? Self.names[index] : hex)
             button.setAccessibilityValue(isSelected)

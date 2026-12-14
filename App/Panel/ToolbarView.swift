@@ -309,10 +309,20 @@ final class ToolbarView: NSView {
 
     // MARK: 新建 Pinboard（工具栏内联输入名称）
 
-    @objc func beginCreatingPinboard() {
-        guard nameField == nil, !isSearching else { return }
+    @objc func beginCreatingPinboard() { startCreatingPinboard() }
+
+    /// 开始新建；正在输入名称或在搜索时不开始，返回 false。名称框在页签末尾，页签多时滚进可见范围。
+    @discardableResult
+    func startCreatingPinboard() -> Bool {
+        guard nameField == nil, !isSearching else { return false }
         showNameField(text: "")
         window?.makeFirstResponder(nameField)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let field = self.nameField else { return }
+            self.layoutSubtreeIfNeeded()
+            self.tabs.scrollToVisible(field.convert(field.bounds, to: self.tabs))
+        }
+        return true
     }
 
     private func showNameField(text: String) {
@@ -353,6 +363,12 @@ final class ToolbarView: NSView {
         return (tabsScroll.frame.width, tabs.frame.width, visibleRect.insetBy(dx: -1, dy: -1).contains(selectedFrame))
     }
     var debugMoreButtonFrame: NSRect { moreButton.frame }
+    var debugIsEditingName: Bool { nameField != nil }
+    /// 名称框里填上 `text` 后确认，或取消（走回车、Esc 的同一条路径）。
+    func debugFinishNameField(_ text: String, commit: Bool) {
+        nameField?.stringValue = text
+        endCreatingPinboard(commit: commit)
+    }
     var debugCenterFrame: NSRect { center.frame }
     #endif
 
@@ -363,6 +379,8 @@ final class ToolbarView: NSView {
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: label) ?? NSImage()
         let button = NSButton(image: image, target: nil, action: nil)
         button.isBordered = false
+        button.refusesFirstResponder = true
+        button.focusRingType = .none
         button.symbolConfiguration = .init(pointSize: 15, weight: .medium)
         button.contentTintColor = .labelColor
         button.translatesAutoresizingMaskIntoConstraints = false

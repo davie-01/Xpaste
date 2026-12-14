@@ -18,7 +18,11 @@ private func textItem(_ string: String) -> ClipItemSnapshot {
         #expect(ClipClassifier.kind(of: [textItem("see https://example.com")]) == .text)
         #expect(ClipClassifier.kind(of: [textItem("#BCFF0A")]) == .color)
         #expect(ClipClassifier.kind(of: [textItem("ff5500")]) == .color)
-        for notColor in ["#FFF", "#FF550080", "rgb(255, 85, 0)", "red", "0xFF5500", "#notcolor"] {
+        #expect(ClipClassifier.kind(of: [textItem("  ab12cd\n")]) == .color)
+        #expect(ClipClassifier.kind(of: [textItem("#948324")]) == .color)
+        #expect(ClipClassifier.kind(of: [textItem("#000000")]) == .color)
+        for notColor in ["#FFF", "#FF550080", "rgb(255, 85, 0)", "red", "0xFF5500", "#notcolor",
+                         "948324", "000000", "##ff5500", "ff 550", "ＦＦ５５００", "#ＦＦ５５００", "１２３ａｂｃ"] {
             #expect(ClipClassifier.kind(of: [textItem(notColor)]) == .text)
         }
         #expect(ClipClassifier.kind(of: [ClipItemSnapshot(representations: [rep(ClipType.png, "x")])]) == .image)

@@ -170,6 +170,8 @@ final class EditorController: NSObject {
                 let title = NSWorkspace.shared.defaultApplicationName(for: target).map { String(localized: "在 \($0) 中打开") } ?? String(localized: "打开")
                 let open = NSButton(title: title, target: self, action: #selector(openLinkClicked))
                 open.isBordered = false
+                open.refusesFirstResponder = true
+                open.focusRingType = .none
                 open.font = .systemFont(ofSize: 13, weight: .medium)
                 open.contentTintColor = .labelColor
                 open.sizeToFit()

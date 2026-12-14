@@ -138,10 +138,16 @@ public enum ClipClassifier {
         return .unknown
     }
 
-    // 与原版实测一致：恰好 6 位十六进制，# 可有可无；3 位、8 位、rgb()、颜色名都算文本。
+    // 与原版一致：整段恰好 6 位 ASCII 十六进制，开头可有一个 #；3 位、8 位、rgb()、颜色名都算文本。
+    // 带 # 直接算颜色；不带 # 时至少要有一个 a–f 字母，6 位纯数字（验证码、单号等）算文本。
     static func isHexColor(_ text: String) -> Bool {
-        let hex = text.hasPrefix("#") ? text.dropFirst() : Substring(text)
-        return hex.count == 6 && hex.allSatisfy(\.isHexDigit)
+        let hasHash = text.hasPrefix("#")
+        let hex = hasHash ? text.utf8.dropFirst() : text.utf8[...]
+        func isASCIIHex(_ byte: UInt8) -> Bool {
+            (0x30...0x39).contains(byte) || (0x41...0x46).contains(byte) || (0x61...0x66).contains(byte)
+        }
+        guard hex.count == 6, hex.allSatisfy(isASCIIHex) else { return false }
+        return hasHash || hex.contains { (0x41...0x46).contains($0) || (0x61...0x66).contains($0) }
     }
 
     static func isWebLink(_ text: String) -> Bool {

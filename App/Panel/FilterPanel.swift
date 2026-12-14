@@ -242,6 +242,8 @@ final class SearchBar: NSView {
     private static func button(_ symbol: String, label: String) -> NSButton {
         let button = NSButton(image: NSImage(systemSymbolName: symbol, accessibilityDescription: label) ?? NSImage(), target: nil, action: nil)
         button.isBordered = false
+        button.refusesFirstResponder = true
+        button.focusRingType = .none
         button.symbolConfiguration = .init(pointSize: 13, weight: .regular)
         button.contentTintColor = .secondaryLabelColor
         return button

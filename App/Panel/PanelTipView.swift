@@ -40,6 +40,8 @@ final class PanelTipView: NSView {
         enable.target = self
         enable.action = #selector(enableClicked)
         enable.isBordered = false
+        enable.refusesFirstResponder = true
+        enable.focusRingType = .none
         enable.font = .systemFont(ofSize: 13, weight: .medium)
         enable.contentTintColor = .labelColor
         // 两张提示的按钮都叫“启用”，单独听分不清，辅助功能的名称说清启用什么（直接粘贴那张的标题本身就是）。
@@ -51,6 +53,8 @@ final class PanelTipView: NSView {
         let closeLabel = String(localized: "关闭此提示")
         let close = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: closeLabel)!, target: self, action: #selector(dismissClicked))
         close.isBordered = false
+        close.refusesFirstResponder = true
+        close.focusRingType = .none
         close.symbolConfiguration = .init(pointSize: 12, weight: .medium)
         close.contentTintColor = .tertiaryLabelColor
         close.toolTip = closeLabel

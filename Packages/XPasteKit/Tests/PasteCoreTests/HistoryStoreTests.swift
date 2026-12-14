@@ -529,6 +529,21 @@ private let t0 = Date(timeIntervalSinceReferenceDate: 800_000_000)
         #expect(inBoard.map(\.id) == [clip.id])
     }
 
+    @Test func createPinboardPinningMovesItemsInOrder() throws {
+        let temp = try TempStore()
+        let old = try temp.store.createPinboard(name: "Old", colorHex: "#FFCC00")
+        let a = try temp.store.record(text("a"), now: t0)
+        let b = try temp.store.record(text("b"), now: t0 + 1)
+        try temp.store.pin(ids: [a.id], to: old.id)
+
+        // 多选一起放进新建的 Pinboard，按给定顺序；已经不存在的条目跳过；原来所在的 Pinboard 里不再有它。
+        let board = try temp.store.createPinboard(name: "New", colorHex: "#009BFF", pinning: [b.id, a.id, 9999])
+        #expect(try temp.store.clips(matching: ClipQuery(scope: .pinboard(board.id))).map(\.id) == [b.id, a.id])
+        #expect(try temp.store.clips(matching: ClipQuery(scope: .pinboard(old.id))).isEmpty)
+        #expect(try temp.store.pinboards().map(\.name) == ["Old", "New"])
+        #expect(try temp.store.integrityReport().isClean)
+    }
+
     @Test func removingPinnedItemFromHistoryKeepsItInPinboard() throws {
         let temp = try TempStore()
         let board = try temp.store.createPinboard(name: "Work", colorHex: "#FFCC00")

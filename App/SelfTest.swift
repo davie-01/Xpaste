@@ -1122,8 +1122,61 @@ enum SelfTest {
                 && (1..<3).allSatisfy { abs(drop.gaps[$0].minX - drop.items[$0 - 1].maxX) < 1 && abs(drop.gaps[$0].maxX - drop.items[$0].minX) < 1 }
                 && abs(drop.gaps[3].minX - drop.items[2].maxX) < 1
             check("Pinboard 排序的落点竖线在相邻卡片之间", gapsOK, "\(drop.gaps)")
+            // 右键菜单的色块：菜单弹出时第一个色块不能被设成焦点、画出焦点环（用户截图）。
+            let swatchFocus = panel.debugSwatchFocus(board.id)
+            check("Pinboard 菜单的色块都不接收焦点、不画焦点环", swatchFocus.count == 8 && swatchFocus.noFocus, "\(swatchFocus)")
+            // 改了 Pinboard 颜色，已经显示的卡片标题栏马上换成新颜色，不用切换一次分类（用户反馈）。
+            let colorBefore = panel.debugCardHeaderHex(0)
+            panel.debugSetPinboardColor(board.id, hex: "#FF534C")
+            await panel.debugSettle()
+            let pinboardColors = (0..<3).map { panel.debugCardHeaderHex($0) }
+            check("Pinboard 里改颜色后卡片标题栏立即换色", colorBefore == "#4B8DF7" && pinboardColors.allSatisfy { $0 == "#FF534C" },
+                  "改前 \(colorBefore ?? "nil") 改后 \(pinboardColors)")
             panel.debugSelect(scope: .history)
             await panel.debugSettle()
+            // 历史里固定在这个 Pinboard 的条目同样用它的颜色。
+            panel.debugSetPinboardColor(board.id, hex: "#29D060")
+            await panel.debugSettle()
+            let historyColors = (0..<3).map { panel.debugCardHeaderHex($0) }
+            check("历史里改颜色后固定条目的标题栏立即换色，选中仍在首卡", historyColors.allSatisfy { $0 == "#29D060" } && panel.debugSelectedIndex == 0,
+                  "\(historyColors) 选中 \(String(describing: panel.debugSelectedIndex))")
+            // 卡片菜单“固定 ▸ 创建 Pinboard...”：建好后选中的卡片放进去，留在当前视图，标题栏换成新颜色（用户决定）。
+            let boardsBefore = try store.pinboards().count
+            let menuClip = panel.debugSelectedID
+            let editingStarted = panel.debugCreatePinboardFromMenu()
+            panel.debugToolbar.debugFinishNameField("菜单新建", commit: true)
+            await panel.debugSettle()
+            let menuBoard = try store.pinboards().first { $0.name == "菜单新建" }
+            let menuBoardItems = try menuBoard.map { try store.clips(matching: ClipQuery(scope: .pinboard($0.id))).map(\.id) } ?? []
+            // 新 Pinboard 的颜色是随机的，可能和原来那个相同：把原来的改成另一种颜色，首卡仍是新颜色、第二张跟着原来的走，才说明首卡确实归了新 Pinboard。
+            let newColor = menuBoard?.colorHex ?? ""
+            let otherColor = PanelController.pinboardColors.first { $0.caseInsensitiveCompare(newColor) != .orderedSame } ?? ""
+            panel.debugSetPinboardColor(board.id, hex: otherColor)
+            await panel.debugSettle()
+            check("卡片菜单新建 Pinboard：选中的条目放进去，留在历史，选中不变，标题栏是新 Pinboard 的颜色",
+                  editingStarted && menuClip != nil && menuBoardItems == [menuClip!] && panel.debugScope == .history
+                      && panel.debugSelectedID == menuClip && PanelController.pinboardColors.contains(newColor)
+                      && panel.debugCardHeaderHex(0) == newColor && panel.debugCardHeaderHex(1) == otherColor,
+                  "新颜色 \(newColor) 第二张 \(panel.debugCardHeaderHex(1) ?? "nil") 编辑 \(editingStarted) 条目 \(menuBoardItems) 视图 \(panel.debugScope) 标题栏 \(panel.debugCardHeaderHex(0) ?? "nil")")
+            // 新建颜色照原版随机取八种之一：抽 200 次八种都出现（漏掉任意一种的概率约 2×10⁻¹¹）。
+            let drawn = Set((0..<200).map { _ in panel.debugRandomPinboardColor() })
+            check("新建 Pinboard 的颜色在八种里随机取", drawn == Set(PanelController.pinboardColors), "抽到 \(drawn.count) 种")
+            // Esc 取消：不建 Pinboard；之后工具栏“+”新建的仍是空的，并切过去。
+            _ = panel.debugCreatePinboardFromMenu()
+            panel.debugToolbar.debugFinishNameField("取消的", commit: false)
+            await panel.debugSettle()
+            let afterCancel = try store.pinboards().count
+            panel.debugToolbar.beginCreatingPinboard()
+            panel.debugToolbar.debugFinishNameField("加号新建", commit: true)
+            await panel.debugSettle()
+            let plusBoard = try store.pinboards().first { $0.name == "加号新建" }
+            let plusItems = try plusBoard.map { try store.clips(matching: ClipQuery(scope: .pinboard($0.id))).count } ?? -1
+            check("取消不建 Pinboard；工具栏“+”新建的是空 Pinboard 并切过去",
+                  afterCancel == boardsBefore + 1 && plusItems == 0 && plusBoard.map { panel.debugScope == .pinboard($0.id) } == true,
+                  "取消后 \(afterCancel)（之前 \(boardsBefore)）加号条目 \(plusItems) 视图 \(panel.debugScope)")
+            panel.debugSelect(scope: .history)
+            await panel.debugSettle()
+            for extra in [menuBoard, plusBoard].compactMap({ $0 }) { try store.deletePinboard(id: extra.id) }
             panel.hide()
 
             // 页签多到放不下时横向滚动（L50）：不压到“更多”按钮，选中的页签滚进可见范围。

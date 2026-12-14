@@ -262,6 +262,8 @@ final class StatusHUD {
         title.textColor = foreground
         title.alignment = .center
         detail.isBordered = false
+        detail.refusesFirstResponder = true
+        detail.focusRingType = .none
         detail.font = .systemFont(ofSize: 13, weight: .medium)
         detail.contentTintColor = foreground
         detail.target = self

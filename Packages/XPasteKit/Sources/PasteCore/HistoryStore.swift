@@ -659,12 +659,15 @@ public final class HistoryStore: Sendable {
     }
 
     @discardableResult
-    public func createPinboard(name: String, colorHex: String, now: Date = Date()) throws -> Pinboard {
+    /// 新建 Pinboard。`pinning` 非空时在同一个事务里把这些条目固定进去（从卡片菜单新建），
+    /// 不会出现建好了却没放进去的中间状态；已经不存在的条目自然跳过。
+    public func createPinboard(name: String, colorHex: String, pinning ids: [Int64] = [], now: Date = Date()) throws -> Pinboard {
         try db.write { db in
             let id = UUID().uuidString
             let next = (try Int.fetchOne(db, sql: "SELECT MAX(sortIndex) FROM list") ?? -1) + 1
             try db.execute(sql: "INSERT INTO list (id, name, color, sortIndex, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?)",
                            arguments: [id, name, colorHex, next, now, now])
+            if !ids.isEmpty { try Self.pin(db, ids: ids, to: id, now: now) }
             return Pinboard(id: id, name: name, colorHex: colorHex, sortIndex: next)
         }
     }
