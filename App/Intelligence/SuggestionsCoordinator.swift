@@ -34,8 +34,12 @@ final class SuggestionsCoordinator {
     private var task: Task<Void, Never>?
     /// 进行中的识别。离开建议、超时时取消它：订阅 CLI 的子进程随之结束（本机模型不一定响应取消）。
     private var classifyTask: Task<SuggestionContext, Error>?
-    /// 上一次推理还没真正结束（超时只是不再等它）。期间不启动新的推理，免得在模型上排队。
-    private(set) var modelBusy = false
+    /// 还没真正结束的那次推理（取消、超时只是不再等它，本机模型不一定马上停）。
+    /// 新请求先等它收尾再推理，不在模型上叠着跑；等的时间算在这次的超时里（2026-12-17 用户定：
+    /// 原来是直接拦下并借用“还在准备中”的提示，快速点、Esc、再点时会冒出来，让人以为 Apple Intelligence 有问题）。
+    private var running: Task<SuggestionContext, Error>?
+    /// 上一次推理还没真正结束。
+    var modelBusy: Bool { running != nil }
 
     init(store: HistoryStore, capturer: WindowCapturing, classifier: ContextClassifying, preflight: SuggestionPreflight) {
         self.store = store
@@ -56,7 +60,6 @@ final class SuggestionsCoordinator {
         if let problem = preflight.problem(bundleID: target.bundleIdentifier, pid: target.processIdentifier) {
             return finish(id, .problem(problem))
         }
-        guard !modelBusy else { return finish(id, .problem(.modelNotReady)) }
         let pid = target.processIdentifier, bundleID = target.bundleIdentifier
         let capturer = capturer, classifier = classifier, store = store
         let started = ContinuousClock.now, budget = classifier.timeout
@@ -68,15 +71,21 @@ final class SuggestionsCoordinator {
             let signpost = Log.signposter.beginInterval("suggest", id: Log.signposter.makeSignpostID())
             defer { Log.signposter.endInterval("suggest", signpost) }
             do {
+                // 上一次推理还在收尾：转圈继续，等它结束再开始（不超过这次的时间预算，超时按“用时太久”处理）
+                if let previous = self.running {
+                    let drained = Task<Void, Error> { _ = try? await previous.value }
+                    try await Self.value(of: drained, within: max(0.1, budget - (ContinuousClock.now - started).seconds))
+                    guard id == self.request else { return }
+                }
                 let capture = Task { @MainActor in try await capturer.capture(pid: pid, maxDimension: Self.maxImageDimension) }
                 let image = try await Self.value(of: capture, within: Self.captureTimeout)
                 guard id == self.request else { return }
-                self.modelBusy = true
                 let classify = Task.detached(priority: .userInitiated) { try await classifier.classify(image) }
                 self.classifyTask = classify
+                self.running = classify
                 Task { [weak self] in
                     _ = try? await classify.value
-                    self?.modelBusy = false
+                    if self?.running == classify { self?.running = nil }
                 }
                 let remaining = budget - (ContinuousClock.now - started).seconds
                 var context: SuggestionContext

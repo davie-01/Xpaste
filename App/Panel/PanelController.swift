@@ -559,6 +559,8 @@ final class PanelController: NSObject {
     /// 面板左上角的液态水滴按钮，和盖在玻璃里的光效（照原版逐帧还原）。
     private let orb = IntelligenceOrbView()
     private let glow = IntelligenceGlowView()
+    /// 等建议结果时卡片区正中间的转圈光点。
+    private let spinner = IntelligenceSpinnerView()
     /// 铺光时盖在列表上的卡片快照，随光从左往右淡出。
     /// 粘贴泛光期间等着收起面板的那次粘贴；期间再按回车不重复粘贴。
     private var bloomingPaste = false
@@ -778,6 +780,7 @@ final class PanelController: NSObject {
         // 建议随面板结束：进行中的请求作废，截图和模型会话随之释放；下次唤起是普通列表。
         leaveSuggestions()
         glow.hide(animated: false)
+        spinner.hide()
         hideCompletions = completion.map { [$0] } ?? []
         let token = presentation
 
@@ -1025,6 +1028,9 @@ final class PanelController: NSObject {
         glow.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(glow, positioned: .above, relativeTo: scrollView)
         glow.layer?.zPosition = 5
+        // 转圈光点在光效上面，同样不接收鼠标。
+        content.addSubview(spinner, positioned: .above, relativeTo: glow)
+        spinner.layer?.zPosition = 6
         for view in [toolbar, statusStack] as [NSView] {
             view.wantsLayer = true
             view.layer?.zPosition = 10
@@ -1078,6 +1084,8 @@ final class PanelController: NSObject {
 
             emptyLabel.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
             emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
+            spinner.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
             glow.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             glow.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             glow.topAnchor.constraint(equalTo: content.topAnchor),
@@ -2584,9 +2592,11 @@ final class PanelController: NSObject {
         guard canSuggest else {
             orb.hide()
             glow.hide(animated: false)
+            spinner.hide()
             // 用不了建议时释放软胶球的帧图集和光效管线；再打开时第一次显示才重新加载。
             IntelligenceOrbView.releaseResources()
             IntelligenceGlowView.releaseResources()
+            IntelligenceSpinnerView.releaseResources()
             return false
         }
         return true
@@ -2640,6 +2650,8 @@ final class PanelController: NSObject {
         panel.makeFirstResponder(collectionView)
         if orb.isHidden || !animate { orb.hide() } else { orb.dissolve() }
         glow.beginLoading(sweeping: sweeping && animate, cover: cover)
+        // 有白光波浪时等它先从中间散开一点，转圈光点再出现。
+        spinner.start(delay: sweeping && animate ? Self.spinnerDelay : 0, animated: animate)
         suggestions.preflight.ignoredBundleIDs = preferences.ignoredBundleIDs
         suggestions.start(target: targetApp)
     }
@@ -2651,6 +2663,11 @@ final class PanelController: NSObject {
         toolbar.highlightsScope = true
         refreshTips()
         suggestions.cancel()
+        // 离开建议（Esc、点页签、搜索）：转圈光点先缩回去，普通列表等它缩下去再淡入，不叠在一起（用户 2026-12-17 定）。
+        // 收起面板时由收起流程直接收掉光点。
+        if isVisible, !isHiding {
+            revealCardsAfterSpinner(spinner.finish(animated: animationsEnabled))
+        }
         if isVisible, !isHiding {
             showOrbIdle()
         }
@@ -2663,10 +2680,14 @@ final class PanelController: NSObject {
             // 按 ID 取最新的摘要（锁定条目在候选阶段已排除）；已被删的跳过。
             let clips = ((try? store.summaries(ids: ids)) ?? []).filter { !$0.isLocked }
             glow.showResults()
-            installSuggestions(clips, message: SuggestionProblem.nothingRelevant.message, staggered: true)
+            // 光点先缩回去，建议卡片等它缩下去再依次淡入
+            let wait = spinner.finish(animated: animationsEnabled)
+            installSuggestions(clips, message: SuggestionProblem.nothingRelevant.message, staggered: true, after: wait)
         case .problem(let problem):
             glow.showResults()
+            let wait = spinner.finish(animated: animationsEnabled)
             installSuggestions([], message: problem.message)
+            revealCardsAfterSpinner(wait)
         case .idle, .preflight, .loading:
             break
         }
@@ -2674,7 +2695,8 @@ final class PanelController: NSObject {
 
     /// 换上建议结果。`message` 为 nil 时不显示空列表提示（加载中，原版只有光圈）。
     /// `staggered`：卡片照原版从左到右依次淡入，每张约 0.2 秒、间隔约 0.07 秒，不位移不缩放。
-    private func installSuggestions(_ clips: [ClipSummary], message: String?, staggered: Bool = false) {
+    /// `after`：转圈光点缩回动画还要多久；卡片（或空列表提示）等它缩下去再出来。
+    private func installSuggestions(_ clips: [ClipSummary], message: String?, staggered: Bool = false, after: CFTimeInterval = 0) {
         visibleClips = clips
         dataGeneration += 1
         stopCardScroll().forEach { $0(false) }
@@ -2687,9 +2709,12 @@ final class PanelController: NSObject {
         anchorID = selectedID
         applySelection(scroll: false)
         if !clips.isEmpty { announceSelection() }
-        guard staggered, animationsEnabled, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        guard staggered, !clips.isEmpty, animationsEnabled, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            if staggered { revealCardsAfterSpinner(after) }
+            return
+        }
         collectionView.layoutSubtreeIfNeeded()
-        let now = CACurrentMediaTime()
+        let now = CACurrentMediaTime() + after * Self.spinnerOverlap
         for index in clips.indices {
             guard let view = collectionView.item(at: IndexPath(item: index, section: 0))?.view else { continue }
             view.wantsLayer = true
@@ -2700,6 +2725,28 @@ final class PanelController: NSObject {
             fade.duration = 0.2
             fade.fillMode = .backwards
             view.layer?.add(fade, forKey: "suggestionIn")
+        }
+    }
+
+    /// 点下后转圈光点晚这么久出现（白光波浪先从中间那张卡片散开）。
+    static let spinnerDelay: CFTimeInterval = 0.3
+
+    /// 卡片在转圈光点缩回动画走到这个比例时开始出来：此时光点已缩得很小、几乎淡没，两者不重叠，衔接也不拖。
+    static let spinnerOverlap: CFTimeInterval = 0.8
+
+    /// 转圈光点缩下去之后再让卡片区出来：卡片区和空列表提示先透明，到时候 0.2 秒淡入。`wait` 为 0 时什么也不做。
+    private func revealCardsAfterSpinner(_ wait: CFTimeInterval) {
+        guard wait > 0 else { return }
+        let begin = CACurrentMediaTime() + wait * Self.spinnerOverlap
+        for view in [scrollView, emptyLabel] as [NSView] {
+            view.wantsLayer = true
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0
+            fade.toValue = 1
+            fade.beginTime = begin
+            fade.duration = 0.2
+            fade.fillMode = .backwards
+            view.layer?.add(fade, forKey: "afterSpinner")
         }
     }
 
@@ -4174,6 +4221,9 @@ extension PanelController {
     var debugIsShowingSuggestions: Bool { isShowingSuggestions }
     var debugOrb: IntelligenceOrbView { orb }
     var debugGlow: IntelligenceGlowView { glow }
+    var debugSpinner: IntelligenceSpinnerView { spinner }
+    /// 卡片区在等转圈光点缩下去（自检用）。
+    var debugCardsWaitForSpinner: Bool { scrollView.layer?.animation(forKey: "afterSpinner") != nil }
     var debugBloomingPaste: Bool { bloomingPaste }
     var debugShowsTips: Bool { !tips.isHidden }
     var debugStatusFrames: (orb: NSRect, height: NSRect) {

@@ -514,7 +514,7 @@ enum SelfTest {
             panel.suggestions.preflight.focusIsSecureField = { _ in false }
             var screenAsked = 0
             panel.confirmScreenAccess = { screenAsked += 1; return false }
-            let orb = panel.debugOrb, glow = panel.debugGlow
+            let orb = panel.debugOrb, glow = panel.debugGlow, spinner = panel.debugSpinner
             let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             let codeClip = try store.record(note("func 自检建议关键词() {\n    run()\n}"), now: Date().addingTimeInterval(-7200))
             func awaitSuggestions() async {
@@ -542,6 +542,7 @@ enum SelfTest {
                   && glow.bandWidth == IntelligenceGlowView.resultsWidth && (reduceMotion || glow.isAnimating)
                   && !panel.debugToolbar.debugAnyTabSelected,
                   "水滴藏 \(orb.isHidden) 状态 \(glow.state) 宽 \(glow.bandWidth) 动画 \(glow.isAnimating) 页签选中 \(panel.debugToolbar.debugAnyTabSelected)")
+            check("出结果后转圈光点收掉（有动画时先缩回中心）", spinner.state == .hidden || spinner.state == .finishing, "\(spinner.state)")
             check("建议不改变历史", try store.summary(id: codeClip.id)?.timestamp == codeClip.timestamp && panel.debugSelectedID == codeClip.id)
             panel.historyDidChange()
             await panel.debugSettle()
@@ -616,7 +617,18 @@ enum SelfTest {
             panel.debugToggleSuggestions()
             for _ in 0..<200 where panel.suggestions.state != .loading { try? await Task.sleep(for: .milliseconds(5)) }
             check("等待结果时光圈流动", glow.state == .loading && (reduceMotion || glow.isAnimating))
+            for _ in 0..<100 where !spinner.debugIsShowing { try? await Task.sleep(for: .milliseconds(5)) }
+            check("等待结果时卡片区中间在转圈（Metal 光点；减弱动态效果时是系统转圈）", [.appearing, .spinning].contains(spinner.state) && spinner.isAnimating
+                  && (reduceMotion ? spinner.debugUsesSystemSpinner && !spinner.debugHasCanvas : spinner.debugHasCanvas),
+                  "状态 \(spinner.state) 画面层 \(spinner.debugHasCanvas) 系统转圈 \(spinner.debugUsesSystemSpinner) 逐帧 \(spinner.isAnimating)")
+            // 有动画时离开建议：转圈光点先缩回去，卡片区等它缩下去再淡入（不重叠）。光点要露面后才有缩回动画。
+            panel.animationsEnabled = true
+            let spinnerShown = spinner.debugIsShowing
             panel.debugSearch("自检条目 4242")
+            let shrinking = spinner.state == .finishing, waiting = panel.debugCardsWaitForSpinner
+            panel.animationsEnabled = false
+            check("结果没回来就离开建议：转圈光点先缩回去，卡片区等它缩下去再出来", !spinnerShown || (shrinking && waiting),
+                  "光点露面 \(spinnerShown) 缩回 \(shrinking) 卡片区等待 \(waiting)")
             await panel.debugSettle()
             try? await Task.sleep(for: .milliseconds(450))
             await panel.debugSettle()
@@ -625,11 +637,35 @@ enum SelfTest {
                   && fakeModel.calls == baseModels + 1,
                   "\(panel.suggestions.state) \(panel.debugVisiblePreviews.prefix(1))")
             panel.debugSearch("")
+            // 本机模型不一定响应取消：点了马上 Esc 再点，第二次要等上一次推理收尾再开始，不报错、不叠着跑
+            fakeModel.ignoresCancel = true
+            fakeModel.delay = 0.4
+            fakeModel.resetInFlight()
+            let callsBeforeRestart = fakeModel.calls
+            panel.debugToggleSuggestions()
+            for _ in 0..<200 where fakeModel.calls == callsBeforeRestart { try? await Task.sleep(for: .milliseconds(5)) }
+            panel.debugPress(keyCode: 53)
+            await panel.debugSettle()
+            let busyAfterEsc = panel.suggestions.modelBusy
+            panel.debugToggleSuggestions()
+            await Task.yield()
+            await panel.debugSettle()
+            let waitingNotRefused = panel.suggestions.state == .loading || panel.suggestions.state == .preflight
+            await awaitSuggestions()
+            let readyAfterWait: Bool = { if case .ready = panel.suggestions.state { return true } else { return false } }()
+            check("点了马上 Esc 再点：等上一次推理收尾再开始，不提示“还在准备中”，推理不叠着跑", busyAfterEsc && waitingNotRefused && readyAfterWait
+                  && fakeModel.calls == callsBeforeRestart + 2 && fakeModel.maxInFlight == 1,
+                  "Esc 后模型忙 \(busyAfterEsc) 第二次在等 \(waitingNotRefused) 状态 \(panel.suggestions.state) 推理 \(fakeModel.calls - callsBeforeRestart) 次 同时最多 \(fakeModel.maxInFlight)")
+            fakeModel.ignoresCancel = false
+            fakeModel.delay = 0.3
+            panel.debugToggleSuggestions()
+            await panel.debugSettle()
             panel.debugToggleSuggestions()
             await awaitSuggestions()
             panel.hide()
             await panel.debugSettle()
             check("收起面板时光效停下，建议结束", !panel.debugIsShowingSuggestions && panel.suggestions.state == .idle && glow.state == .hidden)
+            check("收起面板后转圈光点收掉，画面层拆掉、不逐帧画", spinner.state == .hidden && !spinner.debugIsShowing && !spinner.isAnimating)
             // 面板收起后系统发“是否被挡住”的通知，软胶球借它停掉逐帧画
             for _ in 0..<100 where orb.isWobbling { try? await Task.sleep(for: .milliseconds(10)) }
             check("收起面板后软胶球不再逐帧画，光效的画面层已拆掉", !orb.isWobbling && !glow.debugHasCanvas && !glow.isAnimating)
@@ -664,7 +700,7 @@ enum SelfTest {
             panel.show()
             await panel.debugSettle()
             check("关掉智能建议后软胶球不显示、不逐帧画，帧图集和光效管线已释放", orb.isHidden && !orb.isWobbling && glow.state == .hidden
-                  && !IntelligenceOrbView.debugRendererLoaded && !IntelligenceGlowView.debugRendererLoaded)
+                  && !IntelligenceOrbView.debugRendererLoaded && !IntelligenceGlowView.debugRendererLoaded && !IntelligenceSpinnerView.debugRendererLoaded)
             panel.hide()
             await panel.debugSettle()
             preferences.suggestionsEnabled = true
@@ -2550,6 +2586,9 @@ final class FakeClassifier: ContextClassifying, @unchecked Sendable {
     private var _status: SuggestionModelStatus = .ready
     private var _delay: Double = 0
     private var _calls = 0
+    private var _ignoresCancel = false
+    private var _inFlight = 0
+    private var _maxInFlight = 0
     let context: SuggestionContext
 
     init(context: SuggestionContext) { self.context = context }
@@ -2563,12 +2602,34 @@ final class FakeClassifier: ContextClassifying, @unchecked Sendable {
         set { lock.withLock { _delay = newValue } }
     }
     var calls: Int { lock.withLock { _calls } }
+    /// 像本机模型那样不理会取消：取消后照样等满 `delay` 才结束。
+    var ignoresCancel: Bool {
+        get { lock.withLock { _ignoresCancel } }
+        set { lock.withLock { _ignoresCancel = newValue } }
+    }
+    /// 同时在跑的推理最多有几个（核对不叠着跑）。
+    var maxInFlight: Int { lock.withLock { _maxInFlight } }
+    func resetInFlight() { lock.withLock { _maxInFlight = _inFlight } }
 
     func status() -> SuggestionModelStatus { modelStatus }
 
     func classify(_ image: CGImage) async throws -> SuggestionContext {
-        let wait = lock.withLock { _calls += 1; return _delay }
-        if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+        let (wait, stubborn) = lock.withLock { () -> (Double, Bool) in
+            _calls += 1
+            _inFlight += 1
+            _maxInFlight = max(_maxInFlight, _inFlight)
+            return (_delay, _ignoresCancel)
+        }
+        defer { lock.withLock { _inFlight -= 1 } }
+        if wait > 0 {
+            if stubborn {
+                await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.global().asyncAfter(deadline: .now() + wait) { done.resume() }
+                }
+            } else {
+                try? await Task.sleep(for: .seconds(wait))
+            }
+        }
         return context
     }
 }

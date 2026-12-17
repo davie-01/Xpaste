@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<title>智能建议执行中动画确认</title>
+<style>
+  body { margin: 0; font: 13px -apple-system, "PingFang SC", sans-serif; background: #1d1d22; color: #ddd; }
+  .wrap { display: flex; flex-wrap: wrap; gap: 18px; padding: 16px; align-items: flex-start; }
+  #stage { border-radius: 10px; display: block; }
+  .side { width: 320px; flex: none; }
+  h3 { margin: 14px 0 6px; font-size: 13px; color: #fff; }
+  label { display: grid; grid-template-columns: 104px 1fr 52px; align-items: center; gap: 6px; margin: 3px 0; }
+  label span:last-child { text-align: right; color: #aaa; font-variant-numeric: tabular-nums; }
+  label.check { grid-template-columns: auto 1fr; }
+  input[type=range] { width: 100%; }
+  button, select { font: inherit; padding: 4px 10px; border-radius: 6px; border: 1px solid #555; background: #2c2c33; color: #eee; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin: 6px 0; align-items: center; }
+  .sizes { display: flex; gap: 22px; padding: 0 16px 16px; align-items: flex-end; flex-wrap: wrap; }
+  .sizes figure { margin: 0; text-align: center; color: #999; }
+  .sizes canvas { border-radius: 8px; display: block; margin: 0 auto 4px; }
+  .hint { color: #999; line-height: 1.6; margin: 12px 16px 0; }
+  #state { color: #fc5; }
+  pre { background: #111; padding: 8px; border-radius: 6px; white-space: pre-wrap; font-size: 11px; }
+</style>
+</head>
+<body>
+<p class="hint">第 2 版：照新版 Siri 视频（5～9 秒）逐帧还原。6 个纯白实心点，亮度不变、大小在变：相邻两三个点鼓大（约 2.2 倍），顺着圈的方向略拉长、带一圈不大的柔光，这片“鼓起”顺时针约 1 秒转一圈，整圈也慢慢顺时针转。出现：原位从模糊变清楚，大点亮一下再回落；结束：点变小、缩回中心，模糊淡出。画法就是应用里 Metal 着色器的同一套（这里用 WebGL）。“模拟一次建议”走一遍全过程；滑块实时生效，调好后点“复制参数”发给我。底下一排是实际大小。</p>
+<div class="wrap">
+  <canvas id="stage"></canvas>
+  <div class="side">
+    <div class="row">
+      <button id="sim">模拟一次建议</button>
+      <button id="appear">出现</button><button id="done">完成</button><button id="hide">隐藏</button>
+    </div>
+    <div class="row">
+      <select id="theme"><option value="dark">深色面板</option><option value="light">浅色面板</option></select>
+      <label class="check"><input type="checkbox" id="sphere"><span>垫视频里那种深色玻璃球（对照用）</span></label>
+      <span id="state"></span>
+    </div>
+    <h3>1 点</h3>
+    <div id="lookSliders"></div>
+    <h3>2 转动</h3>
+    <div id="motionSliders"></div>
+    <h3>3 出现与结束</h3>
+    <div id="lifeSliders"></div>
+    <label class="check"><input type="checkbox" id="reduce"><span>减弱动态效果（系统设置打开时）</span></label>
+    <div class="row"><button id="copy">复制参数</button><button id="reset">恢复默认</button></div>
+    <pre id="out"></pre>
+  </div>
+</div>
+<div class="sizes" id="sizes"></div>
+
+<script>
+// ---- 参数（默认值是照视频量的） ----
+const DEFAULTS = {
+  count: 6, ringR: 15, small: 2.3, big: 4.6, bumpPower: 2.2, stretch: 0.2, jitter: 0.06,
+  glowReach: 2.0, glowLight: 0.45,
+  wave: 1.0, spin: 0.1, wobble: 0.06,
+  appearDur: 0.3, bloom: 0.8, doneDur: 0.5, simRun: 3,
+};
+const P = { ...DEFAULTS };
+const SPEC = {
+  look: [
+    ['count', '点数', 3, 12, 1, '个'],
+    ['ringR', '圈半径', 6, 40, 0.5, 'px'],
+    ['small', '小点半径', 0.5, 6, 0.1, 'px'],
+    ['big', '大点半径', 1, 10, 0.1, 'px'],
+    ['bumpPower', '鼓起集中度', 0.5, 6, 0.1, ''],
+    ['stretch', '大点拉长', 0, 0.8, 0.02, ''],
+    ['jitter', '大小抖动', 0, 0.3, 0.01, ''],
+    ['glowReach', '柔光范围', 1, 4, 0.05, '倍'],
+    ['glowLight', '柔光亮度', 0, 1.2, 0.05, ''],
+  ],
+  motion: [
+    ['wave', '鼓起绕圈', 0, 3, 0.05, '圈/s'],
+    ['spin', '整圈自转', -1, 1, 0.02, '圈/s'],
+    ['wobble', '位置漂移', 0, 0.3, 0.01, ''],
+  ],
+  life: [
+    ['appearDur', '出现时长', 0.1, 1, 0.05, 's'],
+    ['bloom', '出现时亮一下', 0, 2, 0.05, ''],
+    ['doneDur', '结束时长', 0.2, 1.5, 0.05, 's'],
+    ['simRun', '模拟执行', 0.5, 8, 0.5, 's'],
+  ],
+};
+const theme = document.getElementById('theme'), sphere = document.getElementById('sphere'), reduce = document.getElementById('reduce');
+const sliderEls = {};
+function buildSliders(id, list) {
+  const box = document.getElementById(id);
+  for (const [key, name, min, max, step, unit] of list) {
+    const l = document.createElement('label');
+    l.innerHTML = `<span>${name}</span><input type=range min=${min} max=${max} step=${step} value=${P[key]}><span></span>`;
+    const input = l.querySelector('input'), val = l.querySelector('span:last-child');
+    input.oninput = () => { P[key] = +input.value; val.textContent = P[key] + (unit ? ' ' + unit : ''); dump(); };
+    sliderEls[key] = input; input.oninput(); box.appendChild(l);
+  }
+}
+const out = document.getElementById('out');
+function dump() { out.textContent = JSON.stringify(P, null, 1); }
+buildSliders('lookSliders', SPEC.look); buildSliders('motionSliders', SPEC.motion); buildSliders('lifeSliders', SPEC.life);
+document.getElementById('copy').onclick = () => { dump(); navigator.clipboard?.writeText(out.textContent); };
+document.getElementById('reset').onclick = () => { for (const [k, v] of Object.entries(DEFAULTS)) { sliderEls[k].value = v; sliderEls[k].oninput(); } };
+
+// ---- 模拟面板（332 高、234 边长的卡片；进入建议后卡片清空，转圈在卡片区正中） ----
+const W = 1180, H = 332, M = 28;
+const stage = document.getElementById('stage');
+const dpr = Math.min(window.devicePixelRatio || 1, 2);
+stage.width = (W + 2 * M) * dpr; stage.height = (H + 2 * M) * dpr;
+stage.style.width = (W + 2 * M) + 'px'; stage.style.height = (H + 2 * M) + 'px';
+const CARDS_TOP = M + 68, SIDE = 234;
+function rr(c, x, y, w, h, r) { c.beginPath(); c.roundRect(x, y, w, h, r); }
+function drawPanel(c, dark, showCards) {
+  const g = c.createLinearGradient(0, 0, W + 2 * M, H + 2 * M);
+  g.addColorStop(0, dark ? '#20263a' : '#9fb7d8'); g.addColorStop(1, dark ? '#3a2433' : '#d9c1d6');
+  c.fillStyle = g; c.fillRect(0, 0, W + 2 * M, H + 2 * M);
+  rr(c, M, M, W, H, 28); c.fillStyle = dark ? 'rgba(38,38,42,0.92)' : 'rgba(246,246,248,0.9)'; c.fill();
+  const tabs = ['剪贴板历史', '常用', '代码', '链接'];
+  let x = M + 120; c.font = '13px -apple-system, "PingFang SC"';
+  tabs.forEach(t => { const w = c.measureText(t).width + 26; c.fillStyle = dark ? '#ddd' : '#333'; c.fillText(t, x + 13, M + 34); x += w + 6; });
+  rr(c, M + W / 2 - 185, M + 15, 370, 30, 15); c.fillStyle = dark ? '#33333a' : '#e8e8ec'; c.fill();
+  c.fillStyle = dark ? '#888' : '#999'; c.fillText('搜索', M + W / 2 - 160, M + 35);
+  if (!showCards) return;
+  const colors = ['#3b82f6', '#f59e0b', '#10b981', '#8b5cf6', '#ef4444'];
+  for (let i = 0; i < 5; i++) {
+    const cx = M + 23 + i * (SIDE + 22); if (cx + SIDE > M + W) break;
+    c.save(); rr(c, cx, CARDS_TOP, SIDE, SIDE, 16); c.clip();
+    c.fillStyle = dark ? '#1a1a1a' : '#ffffff'; c.fillRect(cx, CARDS_TOP, SIDE, SIDE);
+    c.fillStyle = colors[i]; c.fillRect(cx, CARDS_TOP, SIDE, 52);
+    c.fillStyle = dark ? '#555' : '#d8d8de';
+    for (let k = 0; k < 7; k++) c.fillRect(cx + 12, CARDS_TOP + 66 + k * 18, SIDE - 24 - (k % 3) * 30, 8);
+    c.restore();
+  }
+}
+
+// ---- 状态 ----
+let phase = 'hidden', phaseT0 = 0, simTimer = null;
+const stateEl = document.getElementById('state');
+const NAMES = { hidden: '', appearing: '出现中', spinning: '执行中', finishing: '结束中' };
+function go(p) { phase = p; phaseT0 = performance.now() / 1000; stateEl.textContent = NAMES[p]; }
+document.getElementById('appear').onclick = () => { clearTimeout(simTimer); go('appearing'); };
+document.getElementById('done').onclick = () => { clearTimeout(simTimer); if (phase === 'appearing' || phase === 'spinning') go('finishing'); };
+document.getElementById('hide').onclick = () => { clearTimeout(simTimer); go('hidden'); };
+document.getElementById('sim').onclick = () => {
+  clearTimeout(simTimer); go('appearing');
+  simTimer = setTimeout(() => go('finishing'), (P.appearDur + P.simRun) * 1000);
+};
+
+// ---- 每个点（应用里在 CPU 上算同样的东西） ----
+const SEEDS = Array.from({ length: 16 }, (_, i) => { const s = Math.sin(i * 12.9898 + 4.1) * 43758.5453; return s - Math.floor(s); });
+const smooth = x => { x = Math.min(Math.max(x, 0), 1); return x * x * (3 - 2 * x); };
+let wavePhase = 0, spinPhase = 0;
+// 返回 { dots: [[x, y, r, a, stretch, tx, ty, glow]], blur }，坐标相对圈心，点为单位
+function computeDots(now, st, still, advance) {
+  const t = now - phaseT0;
+  let ringK = 1, sizeK = 1, alphaK = 1, flatten = 0, blur = 0, bloomK = 0;
+  if (st === 'hidden') return null;
+  if (st === 'appearing') {
+    const A = still ? 0.25 : P.appearDur;
+    const x = t / A;
+    alphaK = smooth(x);
+    if (!still) {
+      blur = 1 - smooth(x);
+      ringK = 1 + 0.08 * (1 - smooth(x));
+      bloomK = x < 1 ? smooth(x) : 1 - smooth((t - A) / 0.35);
+    }
+    if (advance && t > A + 0.35) go('spinning');
+  } else if (st === 'finishing') {
+    const D = still ? 0.25 : P.doneDur;
+    const x = t / D;
+    if (still) alphaK = 1 - smooth(x);
+    else {
+      flatten = smooth(x / 0.4);                        // 先变成一样小
+      sizeK = 1 - 0.55 * smooth(x);
+      ringK = 1 - 0.8 * smooth((x - 0.15) / 0.85);      // 再缩回中心
+      blur = smooth((x - 0.35) / 0.65);
+      alphaK = 1 - smooth((x - 0.45) / 0.55);
+    }
+    if (advance && x >= 1) go('hidden');
+  }
+  const n = P.count, dots = [];
+  const head = wavePhase * Math.PI * 2;
+  for (let i = 0; i < n; i++) {
+    const s = SEEDS[i];
+    const base = i / n * Math.PI * 2 - Math.PI / 2 + spinPhase * Math.PI * 2;
+    const angle = base + (still ? 0 : P.wobble * Math.sin(now * (0.8 + s) + s * 20) / n * Math.PI);
+    // 鼓起：跟鼓起中心的角距，余弦包络再取幂，越大越集中
+    let f = still ? 0.35 : Math.pow(0.5 + 0.5 * Math.cos(base - head), P.bumpPower);
+    f *= 1 - flatten;
+    const jit = still ? 0 : P.jitter * Math.sin(now * (1.3 + s * 1.7) + s * 31);
+    const r = (P.small + (P.big - P.small) * f) * (1 + jit) * sizeK;
+    const radial = still ? 0 : P.wobble * P.ringR * 0.5 * Math.sin(now * (1.1 + s) + s * 9);
+    const dist = (P.ringR + radial) * ringK;
+    const glow = P.glowLight * f + P.bloom * bloomK * (0.3 + f);
+    dots.push([Math.cos(angle) * dist, Math.sin(angle) * dist, r, alphaK, 1 + P.stretch * f, -Math.sin(angle), Math.cos(angle), glow]);
+  }
+  return { dots, blur };
+}
+
+// ---- WebGL：和应用里的 Metal 片元着色器同一套算法 ----
+const glc = document.createElement('canvas');
+const gl = glc.getContext('webgl', { premultipliedAlpha: true, alpha: true });
+const VS = 'attribute vec2 p; void main(){ gl_Position = vec4(p, 0., 1.); }';
+const FS = `
+precision highp float;
+uniform vec4 dotA[16];   // x, y（点，原点左上）, 半径, 不透明度
+uniform vec4 dotB[16];   // 拉长, 切向 x, 切向 y, 柔光
+uniform float count, scale, glowReach, blur, aa;
+uniform vec3 color; uniform float additive; uniform vec2 size;
+void main() {
+  vec2 p = vec2(gl_FragCoord.x, size.y - gl_FragCoord.y) / scale;
+  float sum = 0., keep = 1.;
+  for (int i = 0; i < 16; i++) {
+    if (float(i) >= count) break;
+    vec4 A = dotA[i], B = dotB[i];
+    vec2 v = p - A.xy; vec2 t = B.yz; vec2 nrm = vec2(-t.y, t.x);
+    float d = length(vec2(dot(v, t) / B.x, dot(v, nrm)));   // 沿切向拉长的椭圆距离
+    float r = A.z;
+    float soft = aa + blur * r * 0.9;
+    float core = A.w * (1. - smoothstep(r - soft, r + soft, d));
+    float g = clamp(1. - (d - r * 0.6) / max(r * glowReach - r * 0.6, 0.001), 0., 1.);
+    float glow = A.w * B.w * g * g;
+    sum += core + glow;
+    keep *= (1. - min(core, 1.)) * (1. - min(glow, 1.));
+  }
+  float alpha = additive > 0.5 ? min(sum, 1.) : 1. - keep;
+  gl_FragColor = vec4(color * alpha, alpha);
+}`;
+function sh(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw gl.getShaderInfoLog(s); return s; }
+const prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog); gl.useProgram(prog);
+const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+const U = n => gl.getUniformLocation(prog, n);
+const BOX = 96;   // 画面边长（点），同应用
+function renderSpinner(c, cx, cy, k, frame, dark) {
+  if (!frame) return;
+  const px = Math.round(BOX * k * dpr);
+  if (glc.width !== px) { glc.width = px; glc.height = px; }
+  gl.viewport(0, 0, px, px);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  const A = new Float32Array(64), B = new Float32Array(64);
+  frame.dots.forEach((d, i) => {
+    A.set([BOX / 2 + d[0], BOX / 2 + d[1], d[2], d[3]], i * 4);
+    B.set([d[4], d[5], d[6], d[7]], i * 4);
+  });
+  gl.uniform4fv(U('dotA'), A); gl.uniform4fv(U('dotB'), B);
+  gl.uniform1f(U('count'), frame.dots.length); gl.uniform1f(U('scale'), k * dpr); gl.uniform1f(U('glowReach'), P.glowReach);
+  gl.uniform1f(U('blur'), frame.blur); gl.uniform1f(U('aa'), 0.6 / (k * dpr));
+  gl.uniform2f(U('size'), px, px);
+  // 深色：白色、亮度相加；浅色：白点看不见，改成深灰按透明叠
+  if (dark) { gl.uniform3f(U('color'), 1, 1, 1); gl.uniform1f(U('additive'), 1); }
+  else { gl.uniform3f(U('color'), 70 / 255, 70 / 255, 80 / 255); gl.uniform1f(U('additive'), 0); }
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const side = BOX * k;
+  if (sphere.checked) {
+    c.save(); c.beginPath(); c.arc(cx, cy, 37 * k, 0, 7); c.fillStyle = '#050505'; c.fill();
+    c.strokeStyle = 'rgba(255,255,255,0.25)'; c.lineWidth = 1; c.stroke(); c.restore();
+  }
+  c.drawImage(glc, cx - side / 2, cy - side / 2, side, side);
+}
+
+// ---- 下面一排：实际大小（一直在转） ----
+const sizeBox = document.getElementById('sizes');
+const SIZE_VIEWS = [];
+for (const dark of [true, false]) for (const k of [0.75, 1, 1.4]) {
+  const f = document.createElement('figure'), cv = document.createElement('canvas');
+  const w = 180, h = 130;
+  cv.width = w * dpr; cv.height = h * dpr; cv.style.width = w + 'px'; cv.style.height = h + 'px';
+  cv.style.background = dark ? '#26262a' : '#f6f6f8';
+  f.appendChild(cv); f.append(`${dark ? '深色' : '浅色'} · ${k} 倍`); sizeBox.appendChild(f);
+  SIZE_VIEWS.push({ cv, k, dark, w, h });
+}
+
+// ---- 主循环 ----
+const ctx = stage.getContext('2d');
+let lastNow = performance.now() / 1000;
+function frame() {
+  const now = performance.now() / 1000, dt = Math.min(now - lastNow, 0.1); lastNow = now;
+  const still = reduce.checked;
+  if (!still) {
+    const boost = phase === 'finishing' ? 0.3 : 0;
+    wavePhase += P.wave * dt; spinPhase += (P.spin + boost) * dt;
+  }
+  const dark = theme.value === 'dark';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  drawPanel(ctx, dark, phase === 'hidden');
+  renderSpinner(ctx, M + W / 2, CARDS_TOP + SIDE / 2, 1, computeDots(now, phase, still, true), dark);
+  const running = computeDots(now, 'spinning', still, false);
+  for (const v of SIZE_VIEWS) {
+    const c = v.cv.getContext('2d');
+    c.setTransform(dpr, 0, 0, dpr, 0, 0); c.clearRect(0, 0, v.w, v.h);
+    renderSpinner(c, v.w / 2, v.h / 2, v.k, running, v.dark);
+  }
+  requestAnimationFrame(frame);
+}
+go('appearing');
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
