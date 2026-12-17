@@ -164,7 +164,7 @@ struct MCPTools: Sendable {
         var query = ClipQuery(text: try optionalString("query", arguments) ?? "")
         query.includePinnedOnly = true
         if let pinboard = try optionalString("pinboard_id", arguments) {
-            guard try store.pinboards().contains(where: { $0.id == pinboard }) else { throw Self.noPinboard(pinboard) }
+            guard try publicPinboards().contains(where: { $0.id == pinboard }) else { throw Self.noPinboard(pinboard) }
             query.scope = .pinboard(pinboard)
         }
         if let type = try optionalString("type", arguments) {
@@ -219,8 +219,10 @@ struct MCPTools: Sendable {
         let content = try requiredString("content", arguments)
         guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ToolError("`content` needs some text.") }
         let listID = try optionalString("list_id", arguments)
-        if let listID, try !store.pinboards().contains(where: { $0.id == listID }) { throw Self.noPinboard(listID) }
+        if let listID, try !publicPinboards().contains(where: { $0.id == listID }) { throw Self.noPinboard(listID) }
         let created = try store.createItem(textSnapshot(content), pinTo: listID)
+        // 相同内容已在锁定的 Pinboard 里：存储层不动它，这里也不交出它的 id。
+        guard !created.isLocked else { throw ToolError("The item could not be created.") }
         onChange()
         return .data(summary(created))
     }
@@ -289,7 +291,7 @@ struct MCPTools: Sendable {
     private func createPinboard(_ arguments: [String: JSONValue]) throws -> ToolResult {
         let name = try requiredString("name", arguments).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { throw ToolError("`name` needs some text.") }
-        let count = try store.pinboards().count
+        let count = try publicPinboards().count
         let board = try store.createPinboard(name: name, colorHex: pinboardColors[count % pinboardColors.count])
         onChange()
         return .data(try pinboardSummary(board.id))
@@ -345,7 +347,7 @@ struct MCPTools: Sendable {
 
     private func pinboardSummaries() throws -> [JSONValue] {
         let counts = try store.pinboardItemCounts()
-        return try store.pinboards().map { ["id": .string($0.id), "name": .string($0.name), "itemCount": .int(counts[$0.id] ?? 0)] }
+        return try publicPinboards().map { ["id": .string($0.id), "name": .string($0.name), "itemCount": .int(counts[$0.id] ?? 0)] }
     }
 
     private func pinboardSummary(_ id: String) throws -> JSONValue {
@@ -353,16 +355,22 @@ struct MCPTools: Sendable {
         return value
     }
 
+    /// 锁定 Pinboard 里的条目对 MCP 一律按不存在处理（本地面板已解锁也一样）。
     private func item(_ id: String) throws -> ClipSummary {
-        guard let clip = try store.summary(uuid: id) else {
+        guard let clip = try store.summary(uuid: id), !clip.isLocked else {
             throw ToolError("There is no item with id \(id); get ids from search.")
         }
         return clip
     }
 
     private func pinboard(_ id: String) throws -> Pinboard {
-        guard let board = try store.pinboards().first(where: { $0.id == id }) else { throw Self.noPinboard(id) }
+        guard let board = try publicPinboards().first(where: { $0.id == id }) else { throw Self.noPinboard(id) }
         return board
+    }
+
+    /// MCP 看得到的 Pinboard：锁定的不算。
+    private func publicPinboards() throws -> [Pinboard] {
+        try store.pinboards().filter { !$0.isLocked }
     }
 
     private func textSnapshot(_ text: String) -> ClipSnapshot {

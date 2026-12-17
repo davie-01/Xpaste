@@ -141,6 +141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stack.recordDropped = { [weak self] snapshot in await self?.recordDropped(snapshot) }
         self.stack = stack
         panelController.onAddToStack = { [weak self] in self?.stack?.add($0) }
+        panelController.onPinboardLocked = { [weak self] in self?.stack?.removeLockedItems() }
         panelController.isStackOpen = { [weak self] in self?.stack?.isOpen ?? false }
 
         monitor.policy = AppPreferences.shared.capturePolicy
@@ -563,8 +564,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .success(let summary):
                 self.panelController.historyDidChange()
                 if summary.kind == .text { self.kickRichRefresh() }
-                // Stack 开着时，这次复制同时排进队列。
-                self.stack?.collect(snapshot, summary: summary)
+                // Stack 开着时，这次复制同时排进队列。锁定 Pinboard 里已有的内容不排（技术设计“锁定收藏板”）。
+                if !summary.isLocked { self.stack?.collect(snapshot, summary: summary) }
                 SoundEffects.shared.play(.copy)
                 self.statusIcon?.playCapture()
                 if snapshot.kind == .image, let ocrIndexer = self.ocrIndexer { Task { await ocrIndexer.kick() } }

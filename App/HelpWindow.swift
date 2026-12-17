@@ -84,6 +84,8 @@ struct HelpView: View {
             HelpTopic(id: "find", title: "查找", symbol: "magnifyingglass", lines: [
                 String(localized: "面板打开后直接打字就会开始搜索，图片里的文字也能搜到。"),
                 String(localized: "用搜索框旁的筛选，按内容类型、来源应用或 Pinboard 缩小范围。"),
+                String(localized: "选中一条按 ⌘G，回到它所在的历史或 Pinboard，看看前后复制了什么：搜索结果、Pinboard 里同时在历史中的条目、历史里已固定的条目都可以。右键菜单最上面也可以选去哪里。"),
+                String(localized: "点面板左上角的琥珀色软胶球，XPaste 看一眼你要粘贴到的窗口，从历史里挑出最可能用到的几条；按 Esc、点任意页签或开始搜索回到完整历史，收起面板后建议也就结束了。需要屏幕录制权限。默认在这台 Mac 上用 Apple Intelligence 识别；也可以在“设置 › 智能”里改用本机已登录的 Claude Code 或 Codex CLI，这时截图会发给对应的服务。"),
             ]),
             HelpTopic(id: "preview", title: "预览与编辑", symbol: "eye", lines: [
                 String(localized: "按空格预览选中的内容，再按一次或按 Esc 关闭。"),
@@ -93,6 +95,7 @@ struct HelpView: View {
                 String(localized: "常用的内容可以固定到 Pinboard 里，不会随保留期限被清掉。"),
                 String(localized: "把卡片拖到顶部的页签上就能固定；⇧⌘N 新建 Pinboard。"),
                 String(localized: "按 \(shortcut(keys.previousPinboard)) / \(shortcut(keys.nextPinboard)) 在页签之间切换。"),
+                String(localized: "右键点 Pinboard 页签可以锁定它：里面的条目不再出现在历史和搜索里，查看前要用 Touch ID 或密码验证；收起面板或按 ⇧⌘L 会重新锁定。"),
             ]),
             HelpTopic(id: "stack", title: "Paste Stack", symbol: "square.stack.3d.up", lines: [
                 String(localized: "按 \(shortcut(keys.stack)) 打开 Paste Stack，之后复制的内容会依次排进队列；在面板里选中条目再按它，或右键选“创建 Stack”，就用选中的条目建一个。"),

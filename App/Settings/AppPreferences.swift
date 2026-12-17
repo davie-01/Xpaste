@@ -141,6 +141,18 @@ struct AppPreferences: @unchecked Sendable {
         nonmutating set { defaults.set(newValue, forKey: "recognitionAutoDetect") }
     }
 
+    /// 工具栏上的“建议”按钮（智能剪贴板）。默认显示；只有用户点它时才看目标窗口。
+    var suggestionsEnabled: Bool {
+        get { defaults.object(forKey: "suggestionsEnabled") as? Bool ?? true }
+        nonmutating set { defaults.set(newValue, forKey: "suggestionsEnabled") }
+    }
+
+    /// 建议用哪种方式识别目标窗口。默认用本机的 Apple Intelligence；改用订阅 CLI 时截图会发到云端，切换前在设置里确认。
+    var suggestionProvider: SuggestionProvider {
+        get { defaults.string(forKey: "suggestionProvider").flatMap(SuggestionProvider.init(rawValue:)) ?? .appleIntelligence }
+        nonmutating set { defaults.set(newValue.rawValue, forKey: "suggestionProvider") }
+    }
+
     /// MCP 服务默认关闭；关闭时不监听任何端口。
     var mcpEnabled: Bool {
         get { defaults.bool(forKey: "mcpEnabled") }

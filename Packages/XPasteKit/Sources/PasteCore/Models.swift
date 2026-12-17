@@ -31,6 +31,8 @@ public struct ClipSummary: Sendable, Identifiable, Equatable {
     public let fileBytes: Int64?
     /// 带 RTF 的文本条目开头一段的富文本（RTF 数据），卡片按它显示，和原版一样（L98）。
     public let richPreview: Data?
+    /// 所属 Pinboard 已锁定。这类条目只在解锁后的那个 Pinboard 里出现，拖出、分享、编辑、加入 Stack 都不提供。
+    public var isLocked = false
 
     public var filePaths: [String] {
         kind == .file ? previewText.split(separator: "\n").map(String.init) : []
@@ -42,6 +44,8 @@ public struct Pinboard: Sendable, Identifiable, Equatable {
     public var name: String
     public var colorHex: String
     public var sortIndex: Int
+    /// 已锁定：里面的条目不出现在历史、搜索和 MCP 里，面板里经系统验证后才能看。
+    public var isLocked = false
 }
 
 public struct ClipQuery: Sendable, Equatable {
@@ -62,11 +66,25 @@ public struct ClipQuery: Sendable, Equatable {
     public var includePinnedOnly = false
     /// 条目名称包含这段文字（不区分 ASCII 大小写）。
     public var titleContains: String?
+    /// 面板里已验证解锁的 Pinboard。只在查询其中某个 Pinboard 本身时生效，历史和搜索仍不含它们的条目。
+    public var unlockedPinboardIDs: Set<String> = []
 
     public init(scope: Scope = .history, text: String = "") {
         self.scope = scope
         self.text = text
     }
+}
+
+/// 条目在某个列表里的位置和它周围的一段，“定位原列表”（⌘G）用。
+public struct ClipLocation: Sendable, Equatable {
+    public let scope: ClipQuery.Scope
+    public let targetID: Int64
+    /// `clips` 第一条在整个列表里的位次（从 0 起）。
+    public let startOffset: Int
+    /// 按列表原来的顺序排列，包含目标。
+    public let clips: [ClipSummary]
+    /// 这一段之后还有条目。
+    public let hasMoreAfter: Bool
 }
 
 /// 一张等待文字识别的图片。带上 uuid 是为了写回结果时确认还是同一条记录。

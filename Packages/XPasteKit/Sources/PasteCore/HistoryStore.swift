@@ -142,6 +142,11 @@ public final class HistoryStore: Sendable {
                 CREATE INDEX item_on_rich_pending ON item(id) WHERE kind = 'text' AND richState = 0;
                 """)
         }
+        migrator.registerMigration("v9-list-lock") { db in
+            // 锁定的 Pinboard：里面的条目不出现在历史、搜索、MCP 和建议里，在面板里经系统验证后才能看（技术设计“锁定收藏板”）。
+            // 只是应用内的访问控制，内容照旧存放；条目的时间戳不动，取消锁定后原本在历史里的条目按原时间回来。
+            try db.execute(sql: "ALTER TABLE list ADD COLUMN lockEnabled INTEGER NOT NULL DEFAULT 0 CHECK (lockEnabled IN (0, 1))")
+        }
         return migrator
     }
 
@@ -151,8 +156,9 @@ public final class HistoryStore: Sendable {
     @discardableResult
     public func record(_ snapshot: ClipSnapshot, now: Date = Date()) throws -> ClipSummary {
         try store(snapshot, now: now) { db, id, existed in
+            // 已锁定 Pinboard 里的内容再被复制：不改时间，免得解锁后它跳到历史最前、暴露最近用过。
             if existed {
-                try db.execute(sql: "UPDATE item SET timestamp = ?, updatedAt = ? WHERE id = ?", arguments: [now, now, id])
+                try db.execute(sql: "UPDATE item SET timestamp = ?, updatedAt = ? WHERE id = ? AND \(Self.notLocked)", arguments: [now, now, id])
             }
         }
     }
@@ -255,7 +261,7 @@ public final class HistoryStore: Sendable {
 
     private static func summary(_ db: Database, id: Int64) throws -> ClipSummary? {
         try Row.fetchOne(db, sql: """
-            SELECT item.*, app.bundleID AS bundleID, app.name AS appName, app.color AS appColor
+            SELECT \(Self.summaryColumns)
             FROM item LEFT JOIN app ON app.id = item.appID WHERE item.id = ?
             """, arguments: [id]).map(Self.summary(from:))
     }
@@ -263,7 +269,7 @@ public final class HistoryStore: Sendable {
     /// 粘贴后调用：让条目回到历史最前。
     public func touch(id: Int64, now: Date = Date()) throws {
         try db.write { db in
-            try db.execute(sql: "UPDATE item SET timestamp = ?, updatedAt = ? WHERE id = ?", arguments: [now, now, id])
+            try db.execute(sql: "UPDATE item SET timestamp = ?, updatedAt = ? WHERE id = ? AND \(Self.notLocked)", arguments: [now, now, id])
         }
     }
 
@@ -273,7 +279,7 @@ public final class HistoryStore: Sendable {
             for (offset, id) in ids.enumerated() {
                 // 排在前面的时间稍晚一点。
                 let time = now.addingTimeInterval(-Double(offset) * 0.001)
-                try db.execute(sql: "UPDATE item SET timestamp = ?, updatedAt = ? WHERE id = ?", arguments: [time, time, id])
+                try db.execute(sql: "UPDATE item SET timestamp = ?, updatedAt = ? WHERE id = ? AND \(Self.notLocked)", arguments: [time, time, id])
             }
         }
     }
@@ -630,9 +636,16 @@ public final class HistoryStore: Sendable {
 
     public func pinboards() throws -> [Pinboard] {
         try db.read { db in
-            try Row.fetchAll(db, sql: "SELECT id, name, color, sortIndex FROM list ORDER BY sortIndex, createdAt").map {
-                Pinboard(id: $0["id"], name: $0["name"], colorHex: $0["color"], sortIndex: $0["sortIndex"])
+            try Row.fetchAll(db, sql: "SELECT id, name, color, sortIndex, lockEnabled FROM list ORDER BY sortIndex, createdAt").map {
+                Pinboard(id: $0["id"], name: $0["name"], colorHex: $0["color"], sortIndex: $0["sortIndex"], isLocked: $0["lockEnabled"])
             }
+        }
+    }
+
+    /// 锁定或取消锁定一个 Pinboard。验证由调用方（面板）负责。
+    public func setPinboardLocked(_ locked: Bool, id: String, now: Date = Date()) throws {
+        try db.write { db in
+            try db.execute(sql: "UPDATE list SET lockEnabled = ?, updatedAt = ? WHERE id = ?", arguments: [locked, now, id])
         }
     }
 
@@ -653,6 +666,8 @@ public final class HistoryStore: Sendable {
         return try store(snapshot, now: now) { db, id, existed in
             // 新写入的只固定、不进历史。
             if !existed { try db.execute(sql: "UPDATE item SET timestamp = NULL WHERE id = ?", arguments: [id]) }
+            // 已在锁定 Pinboard 里的相同内容不挪出来。
+            guard try Bool.fetchOne(db, sql: "SELECT \(Self.notLocked) FROM item WHERE id = ?", arguments: [id]) == true else { return }
             let current = try String.fetchOne(db, sql: "SELECT listID FROM item WHERE id = ?", arguments: [id])
             if current != listID { try Self.pin(db, ids: [id], to: listID, now: now) }
         }
@@ -745,15 +760,135 @@ public final class HistoryStore: Sendable {
     // MARK: 读取
 
     public func clips(matching query: ClipQuery = ClipQuery(), limit: Int = 50, offset: Int = 0) throws -> [ClipSummary] {
-        var (filter, order, arguments) = Self.matching(query)
+        try db.read { db in try Self.clips(db, matching: query, limit: limit, offset: offset) }
+    }
+
+    private static func clips(_ db: Database, matching query: ClipQuery, limit: Int, offset: Int) throws -> [ClipSummary] {
+        var (filter, order, arguments) = matching(query)
         arguments += [limit, offset]
         let sql = """
-            SELECT item.*, app.bundleID AS bundleID, app.name AS appName, app.color AS appColor
+            SELECT \(Self.summaryColumns)
             FROM item LEFT JOIN app ON app.id = item.appID
             WHERE \(filter)
             ORDER BY \(order) LIMIT ? OFFSET ?
             """
-        return try db.read { db in try Row.fetchAll(db, sql: sql, arguments: arguments).map(Self.summary(from:)) }
+        return try Row.fetchAll(db, sql: sql, arguments: arguments).map(summary(from:))
+    }
+
+    // MARK: 建议
+
+    /// 建议候选的摘要文字最多取这么多字符。
+    public static let suggestionTextLimit = 400
+
+    /// 智能剪贴板的候选：最近 `recentLimit` 条公开历史，加上按关键词搜到、不在其中的较早条目（每个关键词取前 `keywordLimit` 条命中，新加入的较早条目合计也不超过它），
+    /// 并记下每条命中了几个关键词。只读排序要用的几列，不读缩略图和内容。锁定 Pinboard 里的、只在 Pinboard 里的条目都不在内。
+    public func suggestionCandidates(keywords: [String], recentLimit: Int = 200, keywordLimit: Int = 30) throws -> [SuggestionCandidate] {
+        var seen = Set<String>()
+        let terms = keywords.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }.prefix(5)
+        return try db.read { db in
+            let columns = "item.id, item.kind, item.timestamp, substr(item.previewText, 1, \(Self.suggestionTextLimit)) AS text, app.bundleID AS bundleID"
+            var found: [Int64: SuggestionCandidate] = [:]
+            var order: [Int64] = []
+            func fetch(_ query: ClipQuery, limit: Int) throws -> [SuggestionCandidate] {
+                let (filter, sort, arguments) = Self.matching(query)
+                return try Row.fetchAll(db, sql: "SELECT \(columns) FROM item LEFT JOIN app ON app.id = item.appID WHERE \(filter) ORDER BY \(sort) LIMIT ?",
+                                        arguments: arguments + [limit]).map {
+                    SuggestionCandidate(id: $0["id"], kind: ClipKind(rawValue: $0["kind"]) ?? .unknown, timestamp: $0["timestamp"],
+                                        sourceBundleID: $0["bundleID"], text: $0["text"] ?? "")
+                }
+            }
+            for candidate in try fetch(ClipQuery(), limit: recentLimit) {
+                found[candidate.id] = candidate
+                order.append(candidate.id)
+            }
+            var older = 0
+            for term in terms {
+                for candidate in try fetch(ClipQuery(text: term), limit: keywordLimit) {
+                    if found[candidate.id] == nil {
+                        guard older < keywordLimit else { continue }
+                        older += 1
+                        found[candidate.id] = candidate
+                        order.append(candidate.id)
+                    }
+                    found[candidate.id]?.keywordHits += 1
+                }
+            }
+            return order.compactMap { found[$0] }
+        }
+    }
+
+    // MARK: 定位
+
+    /// 定位原列表（⌘G）：按 `scopes` 的顺序找第一个实际含有这条记录的列表，取它前后各 `contextCount` 条
+    /// （靠近列表两端时由另一侧补齐）。`uuid` 对不上（记录已删、ID 被重用）或哪个列表都不含它时返回 nil。
+    /// 成员检查、位次计算和取这一段在同一个读事务里，结果彼此一致。
+    public func locateClip(id: Int64, uuid: String, in scopes: [ClipQuery.Scope], unlockedPinboardIDs: Set<String> = [],
+                           contextCount: Int = 24) throws -> ClipLocation? {
+        try db.read { db in
+            guard try String.fetchOne(db, sql: "SELECT uuid FROM item WHERE id = ?", arguments: [id]) == uuid else { return nil }
+            for scope in scopes {
+                var query = ClipQuery(scope: scope)
+                query.unlockedPinboardIDs = unlockedPinboardIDs
+                guard let key = try Self.sortKey(db, of: id, matching: query) else { continue }
+                let position = try Self.count(db, matching: query, key.before, key.arguments)
+                // 目标之后最多数 contextCount + 1 条：够判断后面还有没有、后面不够时前面要多取几条，不用数整个列表。
+                let after = try Self.count(db, matching: query, key.after, key.arguments, limit: contextCount + 1)
+                let start = max(0, position - contextCount - max(0, contextCount - after))
+                let clips = try Self.clips(db, matching: query, limit: contextCount * 2 + 1, offset: start)
+                return ClipLocation(scope: scope, targetID: id, startOffset: start, clips: clips, hasMoreAfter: after > contextCount)
+            }
+            return nil
+        }
+    }
+
+    /// 从列表中间开始的一页：以 `anchors` 里第一条仍在列表中的记录为这一页的开头，取 `limit` 条。
+    /// 面板定位后列表不是从头加载的，刷新时靠它保持原来那一段，而不是跳回开头。都不在了返回 nil。
+    public func page(anchoredAt anchors: [Int64], matching query: ClipQuery, limit: Int) throws -> (offset: Int, clips: [ClipSummary])? {
+        try db.read { db in
+            for id in anchors {
+                guard let key = try Self.sortKey(db, of: id, matching: query) else { continue }
+                let position = try Self.count(db, matching: query, key.before, key.arguments)
+                return (position, try Self.clips(db, matching: query, limit: limit, offset: position))
+            }
+            return nil
+        }
+    }
+
+    /// 记录在 `query` 列表里的排序键，写成“排在它前面”“排在它后面”两个条件（共用同一组参数）；不在这个列表里时为 nil。
+    /// 历史按 (timestamp, id) 降序、Pinboard 按 (displayOrder, id) 升序比较，分别走 item_on_timestamp 和 item_on_list，
+    /// 不必把整个列表读出来。历史范围里只在 Pinboard 的条目（includePinnedOnly）不支持定位。
+    private static func sortKey(_ db: Database, of id: Int64, matching query: ClipQuery)
+        throws -> (before: String, after: String, arguments: StatementArguments)? {
+        let (filter, _, arguments) = matching(query)
+        guard try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM item LEFT JOIN app ON app.id = item.appID WHERE \(filter) AND item.id = ?)",
+                                arguments: arguments + [id]) == true,
+              let row = try Row.fetchOne(db, sql: "SELECT timestamp, displayOrder FROM item WHERE id = ?", arguments: [id]) else { return nil }
+        switch query.scope {
+        case .history:
+            // 原样取回存的值再比较，避免日期换算的精度差异。
+            let timestamp: DatabaseValue = row["timestamp"]
+            guard !timestamp.isNull else { return nil }
+            return ("(item.timestamp > ? OR (item.timestamp = ? AND item.id > ?))",
+                    "(item.timestamp < ? OR (item.timestamp = ? AND item.id < ?))", [timestamp, timestamp, id])
+        case .pinboard:
+            let order: Int = row["displayOrder"]
+            return ("(item.displayOrder < ? OR (item.displayOrder = ? AND item.id < ?))",
+                    "(item.displayOrder > ? OR (item.displayOrder = ? AND item.id > ?))", [order, order, id])
+        }
+    }
+
+    /// 列表里满足 `condition` 的条数；给了 `limit` 时数到这么多就停。
+    private static func count(_ db: Database, matching query: ClipQuery, _ condition: String, _ conditionArguments: StatementArguments,
+                              limit: Int? = nil) throws -> Int {
+        let (filter, _, arguments) = matching(query)
+        var sql = "SELECT 1 FROM item LEFT JOIN app ON app.id = item.appID WHERE \(filter) AND \(condition)"
+        var all = arguments + conditionArguments
+        if let limit {
+            sql += " LIMIT ?"
+            all += [limit]
+        }
+        return try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM (\(sql))", arguments: all) ?? 0
     }
 
     /// 符合条件的全部条目 ID，按显示顺序。⌘A 选中整个列表用，不读缩略图等大字段（L33）。
@@ -771,7 +906,7 @@ public final class HistoryStore: Sendable {
             for start in stride(from: 0, to: ids.count, by: 500) {
                 let chunk = Array(ids[start..<min(start + 500, ids.count)])
                 let rows = try Row.fetchAll(db, sql: """
-                    SELECT item.*, app.bundleID AS bundleID, app.name AS appName, app.color AS appColor
+                    SELECT \(Self.summaryColumns)
                     FROM item LEFT JOIN app ON app.id = item.appID WHERE item.id IN (\(Self.marks(chunk.count)))
                     """, arguments: StatementArguments(chunk))
                 for row in rows { let summary = Self.summary(from: row); found[summary.id] = summary }
@@ -786,6 +921,13 @@ public final class HistoryStore: Sendable {
         var arguments = StatementArguments()
         let order: String
 
+        // 已锁定 Pinboard 里的条目一律不见，只有查这个 Pinboard 本身、且调用方说它已解锁时例外（技术设计“锁定收藏板”）。
+        if case .pinboard(let listID) = query.scope, query.unlockedPinboardIDs.contains(listID) {
+            conditions.append("(item.listID IS NULL OR item.listID NOT IN (SELECT id FROM list WHERE lockEnabled = 1 AND id <> ?))")
+            arguments += [listID]
+        } else {
+            conditions.append(notLocked)
+        }
         switch query.scope {
         case .history:
             conditions.append(query.includePinnedOnly ? "(item.timestamp IS NOT NULL OR item.listID IS NOT NULL)" : "item.timestamp IS NOT NULL")
@@ -838,7 +980,7 @@ public final class HistoryStore: Sendable {
     public func summary(uuid: String) throws -> ClipSummary? {
         try db.read { db in
             try Row.fetchOne(db, sql: """
-                SELECT item.*, app.bundleID AS bundleID, app.name AS appName, app.color AS appColor
+                SELECT \(Self.summaryColumns)
                 FROM item LEFT JOIN app ON app.id = item.appID WHERE item.uuid = ?
                 """, arguments: [uuid]).map(Self.summary(from:))
         }
@@ -891,7 +1033,7 @@ public final class HistoryStore: Sendable {
         try db.read { db in
             try Row.fetchAll(db, sql: """
                 SELECT app.bundleID, app.name FROM app
-                WHERE EXISTS (SELECT 1 FROM item WHERE item.appID = app.id) ORDER BY app.name
+                WHERE EXISTS (SELECT 1 FROM item WHERE item.appID = app.id AND \(Self.notLocked)) ORDER BY app.name
                 """).map { (bundleID: $0["bundleID"], name: $0["name"]) }
         }
     }
@@ -1099,9 +1241,18 @@ public final class HistoryStore: Sendable {
             listID: row["listID"], sourceBundleID: row["bundleID"], sourceName: row["appName"], sourceColorHex: row["appColor"],
             linkTitle: row["linkTitle"], linkImage: LinkImageKind(rawValue: row["linkImageKind"]) ?? .none,
             fileBytes: row["fileBytes"],
-            richPreview: row["richPreview"]
+            richPreview: row["richPreview"],
+            isLocked: (row["locked"] as Int?) == 1
         )
     }
+
+    /// 摘要要取的列。`locked` 是所属 Pinboard 是否已锁定。
+    private static let summaryColumns = """
+        item.*, app.bundleID AS bundleID, app.name AS appName, app.color AS appColor,
+        (SELECT lockEnabled FROM list WHERE list.id = item.listID) AS locked
+        """
+    /// 条目不在已锁定的 Pinboard 里。
+    static let notLocked = "(item.listID IS NULL OR item.listID NOT IN (SELECT id FROM list WHERE lockEnabled = 1))"
 
     private static func escapeLike(_ text: String) -> String {
         text.replacingOccurrences(of: "\\", with: "\\\\")

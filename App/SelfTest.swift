@@ -276,6 +276,435 @@ enum SelfTest {
             await panel.debugSettle()
             check("收起后迟到的查询结果作废", panel.debugVisiblePreviews.isEmpty && !panel.debugQueryPending)
 
+            // 2c. 定位原列表（⌘G）：只对搜索结果里的单条生效；回到历史并从目标前后一段开始显示，向前加载、
+            // 有新复制时保持这一段；只在 Pinboard 的条目回到所属 Pinboard；输入法组字时不拦截。
+            func note(_ text: String) -> ClipSnapshot {
+                ClipSnapshot(items: [ClipItemSnapshot(representations: [ClipRepresentation(type: ClipType.plainText, data: Data(text.utf8))])])
+            }
+            panel.show()
+            await panel.debugSettle()
+            check("条目只在眼前的列表里时 ⌘G 不处理", !panel.debugPerformKeyEquivalent(keyCode: 5, modifiers: .command) && panel.debugWindowStart == 0)
+            panel.debugSearch("自检条目 5001 ")
+            await panel.debugSettle()
+            let revealTarget = panel.debugSelectedID
+            let revealTitles = panel.debugContextMenuTitles(index: 0)
+            check("搜索结果的右键菜单最上面是“在剪贴板中显示”", panel.debugLoadedCount == 1 && revealTitles.first == String(localized: "在剪贴板中显示"), "\(revealTitles)")
+            check("⌘G 在搜索框里也生效", panel.debugPerformKeyEquivalent(keyCode: 5, modifiers: .command))
+            await panel.debugSettle()
+            let historyIDs = try store.clipIDs(matching: ClipQuery())
+            let revealPosition = revealTarget.flatMap { historyIDs.firstIndex(of: $0) } ?? -1
+            // 已加载的这一段必须正好是完整列表里从窗口起点开始的那一段。集合视图会提前准备视口外的卡片，
+            // 定位后可能马上又向前或向后加载了一页，所以只要求起点不晚于“目标前 24 条”、且包含目标前后各 24 条。
+            func loadedMatchesHistory() -> Bool {
+                let start = panel.debugWindowStart, ids = panel.debugVisibleIDs
+                return start >= 0 && start + ids.count <= historyIDs.count && ids == Array(historyIDs[start..<(start + ids.count)])
+            }
+            let revealStart = revealPosition - PanelController.revealContext
+            check("⌘G 退出搜索、回到历史并选中原卡片", panel.debugScope == .history && !panel.debugIsSearching && panel.debugSelectedID == revealTarget
+                  && panel.debugWindowStart > 0 && panel.debugWindowStart <= revealStart
+                  && panel.debugWindowStart + panel.debugLoadedCount > revealPosition + PanelController.revealContext && loadedMatchesHistory(),
+                  "位次 \(revealPosition)，窗口起点 \(panel.debugWindowStart)，条数 \(panel.debugLoadedCount)")
+            check("定位后目标卡片整张可见", panel.debugSelectedCardVisibility?.fullyVisible == true)
+            let startBeforePrevious = panel.debugWindowStart
+            panel.debugSelect(index: 3)
+            panel.debugPress(keyCode: 123)
+            await panel.debugSettle()
+            let previousStart = max(0, startBeforePrevious - 50)
+            check("接近开头时向前加载一页，选中项不变", panel.debugWindowStart == previousStart && loadedMatchesHistory()
+                  && panel.debugSelectedID == historyIDs[startBeforePrevious + 2] && panel.debugSelectedCardVisibility?.fullyVisible == true
+                  && panel.debugOnScreenIdentityMismatches.isEmpty,
+                  "窗口起点 \(panel.debugWindowStart)，条数 \(panel.debugLoadedCount)")
+            let windowBefore = panel.debugVisibleIDs
+            let selectedBefore = panel.debugSelectedID
+            let revealFresh = try store.record(note("定位后新复制的内容"))
+            panel.historyDidChange()
+            await panel.debugSettle()
+            check("定位后有新复制，列表保持在原来这一段", panel.debugWindowStart == previousStart + 1 && panel.debugVisibleIDs == windowBefore
+                  && panel.debugSelectedID == selectedBefore, "窗口起点 \(panel.debugWindowStart)")
+            panel.hide()
+            panel.show()
+            await panel.debugSettle()
+            check("重新打开面板从头显示", panel.debugWindowStart == 0 && panel.debugVisiblePreviews.first?.hasPrefix("定位后新复制") == true)
+
+            let revealBoard = try store.createPinboard(name: "定位自检", colorHex: "#009BFF")
+            let pinnedOnly = try store.createItem(note("只在板里的定位条目"), pinTo: revealBoard.id)
+            // 历史里的搜索不含只在 Pinboard 的条目，在这个 Pinboard 里搜。
+            panel.hide()
+            panel.show()
+            await panel.debugSettle()
+            panel.debugSelect(scope: .pinboard(revealBoard.id))
+            panel.debugSearch("只在板里的定位条目")
+            await panel.debugSettle()
+            let boardTitles = panel.debugContextMenuTitles(index: 0)
+            check("只在 Pinboard 的条目只列出所属 Pinboard", boardTitles.contains(String(localized: "在“\(revealBoard.name)”中显示"))
+                  && !boardTitles.contains(String(localized: "在剪贴板中显示")), "\(boardTitles)")
+            _ = panel.debugPerformKeyEquivalent(keyCode: 5, modifiers: .command)
+            await panel.debugSettle()
+            check("在 Pinboard 里搜索时 ⌘G 回到这个 Pinboard 的完整列表", panel.debugScope == .pinboard(revealBoard.id) && !panel.debugIsSearching
+                  && panel.debugSelectedID == pinnedOnly.id && panel.debugWindowStart == 0)
+            // 不在搜索时也有（原版规则）：Pinboard 里同时在历史里的条目可去历史，历史里已固定的条目可去它的 Pinboard。
+            let alsoInHistory = try store.record(note("板里也在历史的定位条目"))
+            try store.pin(ids: [alsoInHistory.id], to: revealBoard.id)
+            panel.hide()
+            panel.debugSelect(scope: .history)
+            panel.show()
+            await panel.debugSettle()
+            panel.debugSelect(index: panel.debugVisibleIDs.firstIndex(of: alsoInHistory.id) ?? 0)
+            let historyTitles = panel.debugContextMenuTitles(index: panel.debugVisibleIDs.firstIndex(of: alsoInHistory.id) ?? 0)
+            check("历史里已固定的条目，右键菜单最上面是“在“板名”中显示”", historyTitles.first == String(localized: "在“\(revealBoard.name)”中显示")
+                  && !historyTitles.contains(String(localized: "在剪贴板中显示")), "\(historyTitles.prefix(3))")
+            _ = panel.debugPerformKeyEquivalent(keyCode: 5, modifiers: .command)
+            await panel.debugSettle()
+            check("在历史里按 ⌘G 去它所在的 Pinboard", panel.debugScope == .pinboard(revealBoard.id) && panel.debugSelectedID == alsoInHistory.id)
+            let boardTitles2 = panel.debugContextMenuTitles(index: panel.debugSelectedIndex ?? 0)
+            check("Pinboard 里同时在历史里的条目，右键菜单最上面是“在剪贴板中显示”", boardTitles2.first == String(localized: "在剪贴板中显示"), "\(boardTitles2.prefix(3))")
+            _ = panel.debugPerformKeyEquivalent(keyCode: 5, modifiers: .command)
+            await panel.debugSettle()
+            check("在 Pinboard 里按 ⌘G 回到历史", panel.debugScope == .history && panel.debugSelectedID == alsoInHistory.id)
+            panel.debugSelect(scope: .pinboard(revealBoard.id))
+            panel.debugSearch("只在板里")
+            await panel.debugSettle()
+            check("输入法组字时 ⌘G 不拦截", panel.debugBeginComposition("dingwei") && !panel.debugPerformKeyEquivalent(keyCode: 5, modifiers: .command))
+            panel.hide()
+            await panel.debugSettle()
+            // 自检加的条目和 Pinboard 去掉，不影响后面的用例（只在板里的条目随 Pinboard 一起删除）。
+            try store.deletePinboard(id: revealBoard.id)
+            try store.removeFromHistory(ids: [revealFresh.id, alsoInHistory.id])
+
+            // 2d. 锁定 Pinboard：系统验证换成假的。上锁后历史、搜索里没有它的条目；板里先显示锁定界面，验证通过才显示；
+            // 锁定条目不能编辑、分享、加入 Stack，拖出只带 ID；⇧⌘L、收起面板都重新上锁；验证途中切走，结果作废；取消锁定后回到历史。
+            let fakeAuth = FakeAuthenticator()
+            panel.authenticator = fakeAuth
+            panel.confirmLock = { _ in true }
+            func awaitAuth() async {
+                for _ in 0..<200 where panel.debugAuthPending { try? await Task.sleep(for: .milliseconds(5)) }
+                await panel.debugSettle()
+            }
+            let lockBoard = try store.createPinboard(name: "锁定自检", colorHex: "#FF534C")
+            let lockedHistory = try store.record(note("锁定自检 历史里的条目"))
+            let lockedOnly = try store.createItem(note("锁定自检 只在板里"), pinTo: lockBoard.id)
+            try store.pin(ids: [lockedHistory.id], to: lockBoard.id)
+            let lockStackBoard = NSPasteboard(name: NSPasteboard.Name("xpaste-selftest-lock-stack"))
+            let lockStack = StackController(store: store, pasteboard: lockStackBoard, interceptsPaste: false) { _ in }
+            let lockStackPublic = try store.record(note("Stack 里的公开条目"))
+            lockStack.add([lockedHistory, lockStackPublic])
+            panel.onPinboardLocked = { lockStack.removeLockedItems() }
+            panel.show()
+            await panel.debugSettle()
+            check("未锁定的 Pinboard 菜单有“锁定 Pinboard…”", panel.debugBoardMenu(lockBoard.id).contains(String(localized: "锁定 Pinboard…")))
+            panel.debugBoardMenu(lockBoard.id, perform: String(localized: "锁定 Pinboard…"))
+            await awaitAuth()
+            check("锁定后历史里没有它的条目，页签带锁，Stack 里它的条目被移除",
+                  try store.pinboards().first { $0.id == lockBoard.id }?.isLocked == true && fakeAuth.calls == 1
+                  && !panel.debugVisibleIDs.contains(lockedHistory.id) && panel.debugToolbar.debugShowsLock(.pinboard(lockBoard.id))
+                  && lockStack.debugTitles == ["Stack 里的公开条目"],
+                  "已锁定 \((try? store.pinboards().first { $0.id == lockBoard.id }?.isLocked) ?? nil) 验证 \(fakeAuth.calls) 次 "
+                  + "历史含它 \(panel.debugVisibleIDs.contains(lockedHistory.id)) 页签锁 \(panel.debugToolbar.debugShowsLock(.pinboard(lockBoard.id))) "
+                  + "Stack \(lockStack.debugTitles)")
+            panel.debugSearch("锁定自检")
+            await panel.debugSettle()
+            check("锁定后搜索不到它的条目", panel.debugLoadedCount == 0, "\(panel.debugVisiblePreviews.prefix(3))")
+            panel.debugSearch("")
+            panel.debugSelect(scope: .pinboard(lockBoard.id))
+            await panel.debugSettle()
+            check("进入锁定的 Pinboard 先显示锁定界面", panel.debugLockedViewVisible && panel.debugLoadedCount == 0)
+            fakeAuth.answer = false
+            panel.debugSubmitPassword("自检密码")
+            await awaitAuth()
+            check("密码不对时仍是锁定界面，密码框清空、留着重输", panel.debugLockedViewVisible && panel.debugLoadedCount == 0 && panel.debugUnlockedPinboards.isEmpty
+                  && panel.debugEnteringPassword && panel.debugPasswordCleared)
+            fakeAuth.answer = true
+            panel.debugSubmitPassword("自检密码")
+            await awaitAuth()
+            check("在面板里输对密码后显示板里的条目，没有系统验证框", fakeAuth.calls == 1 && !panel.debugLockedViewVisible && Set(panel.debugVisibleIDs) == [lockedHistory.id, lockedOnly.id])
+            let lockedIndex = panel.debugVisibleIDs.firstIndex(of: lockedHistory.id) ?? 0
+            let lockedMenu = panel.debugContextMenuTitles(index: lockedIndex)
+            check("锁定条目的右键菜单没有编辑、分享和 Stack", !lockedMenu.contains(String(localized: "编辑")) && !lockedMenu.contains(String(localized: "分享"))
+                  && !lockedMenu.contains(String(localized: "创建 Stack")) && !lockedMenu.contains(String(localized: "添加到 Stack"))
+                  && lockedMenu.contains(String(localized: "复制")), "\(lockedMenu)")
+            let lockedDrag = panel.debugDragPasteboard(at: lockedIndex)
+            check("锁定条目拖出时只带条目 ID", !lockedDrag.isEmpty && lockedDrag.allSatisfy { $0.types == [ClipDrag.idsType] }, "\(lockedDrag.map(\.types))")
+            check("已解锁时板菜单有“立即锁定”", panel.debugBoardMenu(lockBoard.id).contains(String(localized: "立即锁定")))
+            panel.debugPress(keyCode: 37, modifiers: [.command, .shift])
+            await panel.debugSettle()
+            check("⇧⌘L 立即重新锁定", panel.debugLockedViewVisible && panel.debugLoadedCount == 0 && panel.debugUnlockedPinboards.isEmpty)
+            panel.debugSubmitPassword("自检密码")
+            await awaitAuth()
+            panel.hide()
+            panel.show()
+            await panel.debugSettle()
+            check("收起面板后重新上锁", panel.debugScope == .pinboard(lockBoard.id) && panel.debugLockedViewVisible && panel.debugUnlockedPinboards.isEmpty)
+            fakeAuth.holds = true
+            panel.debugSubmitPassword("自检密码")
+            await panel.debugSettle()
+            for _ in 0..<200 where !fakeAuth.isHolding { try? await Task.sleep(for: .milliseconds(5)) }
+            let heldDuringSwitch = fakeAuth.isHolding
+            panel.debugSelect(scope: .history)
+            fakeAuth.release(true)
+            await awaitAuth()
+            panel.debugSelect(scope: .pinboard(lockBoard.id))
+            await panel.debugSettle()
+            check("验证途中换了列表，验证结果作废", heldDuringSwitch && !panel.debugAuthPending && panel.debugUnlockedPinboards.isEmpty && panel.debugLockedViewVisible)
+            fakeAuth.holds = false
+
+            // 照原版：锁定界面中间是带呼吸光圈的指纹，按一下就解锁、不弹验证框；“使用密码…”弹系统密码框，
+            // 验证框关掉后一段时间内面板不因失焦收起（用户真机：验证通过后面板被收起、又上了锁）。
+            fakeAuth.biometrics = true
+            panel.debugSelect(scope: .history)
+            await panel.debugSettle()
+            panel.debugSelect(scope: .pinboard(lockBoard.id))
+            await panel.debugSettle()
+            check("锁定界面中间等指纹，光圈呼吸", panel.debugShowsFingerprint && fakeAuth.embeddedStarts == 1
+                  && (NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || panel.debugFingerprintBreathing))
+            fakeAuth.finishEmbedded(.retry)
+            await panel.debugSettle()
+            check("指纹没对上就重新等", panel.debugShowsFingerprint && fakeAuth.embeddedStarts == 2 && panel.debugLockedViewVisible)
+            panel.debugSelect(scope: .history)
+            await panel.debugSettle()
+            check("离开锁定的板就停止等指纹", fakeAuth.embeddedCancels >= 1 && !panel.debugShowsFingerprint)
+            panel.debugSelect(scope: .pinboard(lockBoard.id))
+            await panel.debugSettle()
+            fakeAuth.finishEmbedded(.success)
+            await panel.debugSettle()
+            check("按指纹直接解锁，不弹验证框", !panel.debugLockedViewVisible && panel.debugLoadedCount == 2
+                  && panel.debugUnlockedPinboards == [lockBoard.id] && panel.isVisible, "验证框 \(fakeAuth.calls) 次")
+            panel.debugPress(keyCode: 37, modifiers: [.command, .shift])
+            await panel.debugSettle()
+            check("重新上锁后又开始等指纹", panel.debugLockedViewVisible && panel.debugShowsFingerprint)
+            fakeAuth.finishEmbedded(.unavailable)
+            await panel.debugSettle()
+            check("指纹用不了时只留密码", panel.debugLockedViewVisible && !panel.debugShowsFingerprint)
+            // 先等开头那次系统验证框（锁定 Pinboard）的焦点宽限过去，再看输密码不会把它重新打开。
+            try? await Task.sleep(for: .seconds(PanelController.authFocusGrace + 0.2))
+            let passwordsBefore = fakeAuth.passwordChecks
+            panel.debugSubmitPassword("自检密码")
+            await awaitAuth()
+            check("指纹用不了时在面板里输密码解锁，不用失焦宽限", fakeAuth.passwordChecks == passwordsBefore + 1 && !panel.debugLockedViewVisible
+                  && !panel.debugSuppressesHideOnResign && panel.isVisible,
+                  "校验 \(fakeAuth.passwordChecks - passwordsBefore) 次，锁定界面 \(panel.debugLockedViewVisible)，宽限 \(panel.debugSuppressesHideOnResign)，可见 \(panel.isVisible)")
+            fakeAuth.biometrics = false
+            let dialogsBefore = fakeAuth.calls
+            panel.debugBoardMenu(lockBoard.id, perform: String(localized: "取消锁定…"))
+            await awaitAuth()
+            let graceRight = panel.debugSuppressesHideOnResign
+            try? await Task.sleep(for: .seconds(PanelController.authFocusGrace + 0.2))
+            check("系统验证框关掉后一段时间内不因失焦收起，之后恢复", fakeAuth.calls == dialogsBefore + 1 && graceRight
+                  && !panel.debugSuppressesHideOnResign && panel.isVisible)
+            panel.debugSelect(scope: .history)
+            await panel.debugSettle()
+            check("取消锁定后条目回到历史，页签不再带锁", try store.pinboards().first { $0.id == lockBoard.id }?.isLocked == false
+                  && panel.debugVisibleIDs.contains(lockedHistory.id) && !panel.debugToolbar.debugShowsLock(.pinboard(lockBoard.id)),
+                  "面板可见 \(panel.isVisible) 验证 \(fakeAuth.calls) 次")
+            panel.hide()
+            await panel.debugSettle()
+            lockStack.close()
+            lockStackBoard.releaseGlobally()
+            panel.onPinboardLocked = nil
+            try store.deletePinboard(id: lockBoard.id)
+            try store.removeFromHistory(ids: [lockedHistory.id, lockStackPublic.id])
+
+            // 2e. 智能剪贴板：截图、模型和预检换成假的。点“建议”给出按场景和关键词挑出的几条，再点回到原列表；
+            // 隐私拒绝、忽略的应用、模型不可用时不截图也不推理；没有屏幕录制权限时先说明；结果没回来就离开，旧结果不会提交。
+            let fakeCapture = FakeCapturer()
+            let fakeModel = FakeClassifier(context: SuggestionContext(scene: .code, keywords: ["自检建议关键词"]))
+            panel.suggestions.capturer = fakeCapture
+            var requestedProviders: [SuggestionProvider] = []
+            panel.classifierFactory = { requestedProviders.append($0); return fakeModel }
+            panel.suggestions.preflight.isSecureInputOn = { false }
+            panel.suggestions.preflight.focusIsSecureField = { _ in false }
+            var screenAsked = 0
+            panel.confirmScreenAccess = { screenAsked += 1; return false }
+            let orb = panel.debugOrb, glow = panel.debugGlow
+            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            let codeClip = try store.record(note("func 自检建议关键词() {\n    run()\n}"), now: Date().addingTimeInterval(-7200))
+            func awaitSuggestions() async {
+                for _ in 0..<400 where [.preflight, .loading].contains(panel.suggestions.state) { try? await Task.sleep(for: .milliseconds(5)) }
+                await panel.debugSettle()
+            }
+            panel.show()
+            await panel.debugSettle()
+            panel.debugSetTarget(.current)
+            check("面板左上角显示琥珀软胶球（帧图集用 Metal 播放），左侧暖光起伏", !orb.isHidden && orb.debugPlaysFrames && glow.state == .idle && (reduceMotion || (orb.isWobbling && glow.isAnimating)),
+                  "隐藏 \(orb.isHidden) 播放帧 \(orb.debugPlaysFrames) 逐帧 \(orb.isWobbling) 光 \(glow.state) \(glow.isAnimating)")
+            panel.debugDragHeight(by: 0, ended: false)
+            let statusFrames = panel.debugStatusFrames
+            check("拖上缘时的高度数值排在水滴右边，不重叠", panel.debugHeightTip.visible && !statusFrames.orb.intersects(statusFrames.height)
+                  && statusFrames.height.minX >= statusFrames.orb.maxX, "\(statusFrames)")
+            panel.debugDragHeight(by: 0, ended: true)
+            panel.debugToggleSuggestions()
+            let sweptRight = glow.state == .loading && glow.bandWidth == IntelligenceGlowView.loadingWidth
+            await awaitSuggestions()
+            check("点水滴：铺光进入加载光圈，再显示按场景和关键词挑出的条目", sweptRight && panel.debugIsShowingSuggestions
+                  && panel.debugVisibleIDs.first == codeClip.id && panel.debugLoadedCount <= SuggestionRanker.limit
+                  && fakeCapture.calls == 1 && fakeModel.calls == 1,
+                  "条数 \(panel.debugLoadedCount)，截图 \(fakeCapture.calls) 次，推理 \(fakeModel.calls) 次，\(panel.suggestions.state)")
+            check("出结果后：水滴藏起，光圈收窄并继续流动，没有页签被选中，不放提示卡片", orb.isHidden && glow.state == .results && !panel.debugShowsTips
+                  && glow.bandWidth == IntelligenceGlowView.resultsWidth && (reduceMotion || glow.isAnimating)
+                  && !panel.debugToolbar.debugAnyTabSelected,
+                  "水滴藏 \(orb.isHidden) 状态 \(glow.state) 宽 \(glow.bandWidth) 动画 \(glow.isAnimating) 页签选中 \(panel.debugToolbar.debugAnyTabSelected)")
+            check("建议不改变历史", try store.summary(id: codeClip.id)?.timestamp == codeClip.timestamp && panel.debugSelectedID == codeClip.id)
+            panel.historyDidChange()
+            await panel.debugSettle()
+            check("显示建议时有新复制，不替换建议", panel.debugIsShowingSuggestions && panel.debugVisibleIDs.first == codeClip.id)
+            var pastedFromSuggestion: [Int64] = []
+            panel.onPaste = { clips, _, _, _ in pastedFromSuggestion = clips.map(\.id) }
+            // 泛光只在有动画时出现，这一步临时打开动画。
+            panel.animationsEnabled = true
+            panel.debugPress(keyCode: 36)
+            let bloomed = panel.debugBloomingPaste
+            for _ in 0..<300 where pastedFromSuggestion.isEmpty { try? await Task.sleep(for: .milliseconds(10)) }
+            panel.animationsEnabled = false
+            check("从建议粘贴：先在卡片上泛黄光，再收起面板粘贴，建议随之结束", (bloomed || reduceMotion) && pastedFromSuggestion == [codeClip.id]
+                  && !panel.isVisible && !panel.debugIsShowingSuggestions && !panel.debugBloomingPaste)
+            panel.onPaste = nil
+            let capturesBeforeReopen = fakeCapture.calls
+            panel.show()
+            await panel.debugSettle()
+            panel.debugSetTarget(.current)
+            check("再次唤起是普通列表，不停留在建议，软胶球回来", !panel.debugIsShowingSuggestions && glow.state == .idle && !orb.isHidden
+                  && panel.debugLoadedCount > SuggestionRanker.limit && fakeCapture.calls == capturesBeforeReopen)
+            panel.debugToggleSuggestions()
+            await awaitSuggestions()
+            check("再点软胶球照常给出建议", fakeCapture.calls == capturesBeforeReopen + 1 && glow.state == .results && panel.debugLoadedCount > 0)
+            panel.debugSelect(scope: .history)
+            await panel.debugSettle()
+            check("点页签回到列表，结束建议，软胶球回来", !panel.debugIsShowingSuggestions
+                  && panel.debugLoadedCount > SuggestionRanker.limit && !orb.isHidden && glow.state == .idle && panel.debugToolbar.debugAnyTabSelected)
+            panel.debugToggleSuggestions()
+            await awaitSuggestions()
+            let inSuggestionsBeforeEsc = panel.debugIsShowingSuggestions
+            panel.debugPress(keyCode: 53)
+            await panel.debugSettle()
+            check("建议模式下按 Esc 退出建议回到列表，面板不收起", inSuggestionsBeforeEsc && !panel.debugIsShowingSuggestions && panel.isVisible
+                  && panel.debugLoadedCount > SuggestionRanker.limit && !orb.isHidden && glow.state == .idle)
+            panel.hide()
+            await panel.debugSettle()
+            panel.show()
+            await panel.debugSettle()
+            panel.debugSetTarget(.current)
+            check("结束建议模式后再唤起是普通列表", !panel.debugIsShowingSuggestions && panel.debugLoadedCount > SuggestionRanker.limit)
+
+            let baseCaptures = fakeCapture.calls, baseModels = fakeModel.calls
+            panel.suggestions.preflight.isSecureInputOn = { true }
+            panel.debugToggleSuggestions()
+            await awaitSuggestions()
+            check("正在输入密码时不截图也不推理", panel.debugLoadedCount == 0 && fakeCapture.calls == baseCaptures && fakeModel.calls == baseModels
+                  && panel.debugEmptyMessage == SuggestionProblem.privateTarget.message && glow.state == .results)
+            panel.debugToggleSuggestions()
+            panel.suggestions.preflight.isSecureInputOn = { false }
+            let savedIgnored = preferences.ignoredBundleIDs
+            preferences.ignoredBundleIDs = savedIgnored.union([Bundle.main.bundleIdentifier ?? ""])
+            panel.debugToggleSuggestions()
+            await awaitSuggestions()
+            check("忽略的应用不截图", fakeCapture.calls == baseCaptures && panel.debugEmptyMessage == SuggestionProblem.privateTarget.message)
+            panel.debugToggleSuggestions()
+            preferences.ignoredBundleIDs = savedIgnored
+            fakeModel.modelStatus = .unavailable(.intelligenceOff)
+            panel.debugToggleSuggestions()
+            await awaitSuggestions()
+            check("Apple Intelligence 没打开时给出说明，不截图", fakeCapture.calls == baseCaptures && fakeModel.calls == baseModels
+                  && panel.debugEmptyMessage == SuggestionProblem.intelligenceOff.message)
+            panel.debugToggleSuggestions()
+            fakeModel.modelStatus = .ready
+            fakeCapture.hasPermission = false
+            panel.debugToggleSuggestions()
+            check("没有屏幕录制权限时先说明，不进入建议", screenAsked == 1 && !panel.debugIsShowingSuggestions && fakeCapture.calls == baseCaptures && fakeCapture.requested == 0)
+            fakeCapture.hasPermission = true
+            await panel.debugSettle()
+
+            fakeModel.delay = 0.3
+            panel.debugToggleSuggestions()
+            for _ in 0..<200 where panel.suggestions.state != .loading { try? await Task.sleep(for: .milliseconds(5)) }
+            check("等待结果时光圈流动", glow.state == .loading && (reduceMotion || glow.isAnimating))
+            panel.debugSearch("自检条目 4242")
+            await panel.debugSettle()
+            try? await Task.sleep(for: .milliseconds(450))
+            await panel.debugSettle()
+            check("结果没回来就搜索：离开建议，旧结果不会提交", !panel.debugIsShowingSuggestions && panel.suggestions.state == .idle
+                  && panel.debugVisiblePreviews.first?.hasPrefix("自检条目 4242") == true && glow.state == .idle
+                  && fakeModel.calls == baseModels + 1,
+                  "\(panel.suggestions.state) \(panel.debugVisiblePreviews.prefix(1))")
+            panel.debugSearch("")
+            panel.debugToggleSuggestions()
+            await awaitSuggestions()
+            panel.hide()
+            await panel.debugSettle()
+            check("收起面板时光效停下，建议结束", !panel.debugIsShowingSuggestions && panel.suggestions.state == .idle && glow.state == .hidden)
+            // 面板收起后系统发“是否被挡住”的通知，软胶球借它停掉逐帧画
+            for _ in 0..<100 where orb.isWobbling { try? await Task.sleep(for: .milliseconds(10)) }
+            check("收起面板后软胶球不再逐帧画，光效的画面层已拆掉", !orb.isWobbling && !glow.debugHasCanvas && !glow.isAnimating)
+            // 出了问题（比如“暂时无法给出建议”）也一样：收起再唤起是普通列表。
+            fakeModel.modelStatus = .unavailable(.intelligenceOff)
+            panel.show()
+            await panel.debugSettle()
+            panel.debugToggleSuggestions()
+            await awaitSuggestions()
+            let problemShown = panel.debugIsShowingSuggestions && panel.debugEmptyMessage == SuggestionProblem.intelligenceOff.message
+            panel.hide()
+            await panel.debugSettle()
+            panel.show()
+            await panel.debugSettle()
+            check("提示过问题后收起再唤起，是普通列表", problemShown && !panel.debugIsShowingSuggestions && panel.debugLoadedCount > SuggestionRanker.limit)
+            panel.hide()
+            await panel.debugSettle()
+            fakeModel.modelStatus = .ready
+            let savedProvider = preferences.suggestionProvider
+            preferences.suggestionProvider = .claude
+            panel.show()
+            await panel.debugSettle()
+            panel.debugToggleSuggestions()
+            check("按设置里选的识别方式生成识别实现", requestedProviders.last == .claude && requestedProviders.first == savedProvider && panel.debugIsShowingSuggestions)
+            await awaitSuggestions()
+            panel.debugSelect(scope: .history)
+            panel.hide()
+            await panel.debugSettle()
+            preferences.suggestionProvider = savedProvider
+            // 关掉智能建议：唤起面板时不显示软胶球、不逐帧画，帧图集和光效管线都释放掉；再打开后照常显示
+            preferences.suggestionsEnabled = false
+            panel.show()
+            await panel.debugSettle()
+            check("关掉智能建议后软胶球不显示、不逐帧画，帧图集和光效管线已释放", orb.isHidden && !orb.isWobbling && glow.state == .hidden
+                  && !IntelligenceOrbView.debugRendererLoaded && !IntelligenceGlowView.debugRendererLoaded)
+            panel.hide()
+            await panel.debugSettle()
+            preferences.suggestionsEnabled = true
+            panel.show()
+            await panel.debugSettle()
+            check("再打开智能建议，软胶球照常用 Metal 播放", !orb.isHidden && orb.debugPlaysFrames && (reduceMotion || orb.isWobbling))
+            panel.hide()
+            await panel.debugSettle()
+            check("订阅 CLI 的问题说明带上服务名", SuggestionProblem.notLoggedIn(.claude).message.contains("Claude Code")
+                  && SuggestionProblem.cliMissing(.codex).message.contains("codex"))
+
+            // 2f. 订阅 CLI 的子进程：标准输入输出往返；超时和取消都在几百毫秒内结束子进程；私有临时目录用完即删。
+            func cliDirectories() -> Int {
+                ((try? FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)) ?? [])
+                    .filter { $0.hasPrefix("xpaste-cli-") }.count
+            }
+            let cliBefore = cliDirectories()
+            let workDirectory = try SubscriptionCLI.makeWorkDirectory()
+            let workMode = (try FileManager.default.attributesOfItem(atPath: workDirectory.path)[.posixPermissions] as? NSNumber)?.intValue
+            let echoed = try await SubscriptionCLI.run(URL(fileURLWithPath: "/bin/cat"), arguments: [], stdin: Data("往返 ok".utf8),
+                                                       directory: workDirectory, timeout: 5)
+            check("子进程的标准输入输出往返，工作目录只有自己可读写", String(decoding: echoed.stdout, as: UTF8.self) == "往返 ok" && echoed.status == 0 && workMode == 0o700)
+            let sleepStart = CACurrentMediaTime()
+            var timedOutProblem: SuggestionProblem?
+            do {
+                _ = try await SubscriptionCLI.run(URL(fileURLWithPath: "/bin/sleep"), arguments: ["30"], stdin: Data(), directory: workDirectory, timeout: 0.3)
+            } catch let error as SuggestionError { timedOutProblem = error.problem }
+            check("超时时结束子进程", timedOutProblem == .timedOut && CACurrentMediaTime() - sleepStart < 3, String(format: "%.2f 秒", CACurrentMediaTime() - sleepStart))
+            let cancelStart = CACurrentMediaTime()
+            let sleeping = Task { try await SubscriptionCLI.run(URL(fileURLWithPath: "/bin/sleep"), arguments: ["30"], stdin: Data(), directory: workDirectory, timeout: 60) }
+            try? await Task.sleep(for: .milliseconds(200))
+            sleeping.cancel()
+            let cancelled = await sleeping.result
+            let cancelledInTime = CACurrentMediaTime() - cancelStart < 3
+            check("取消时结束子进程", { if case .failure(let error) = cancelled { error is CancellationError } else { false } }() && cancelledInTime)
+            try FileManager.default.removeItem(at: workDirectory)
+            check("订阅 CLI 的临时目录不留在系统临时目录里", cliDirectories() == cliBefore)
+            fakeModel.delay = 0
+            try store.removeFromHistory(ids: [codeClip.id])
+
             // 3. 预览浮层：空格开关、方向键跟随、Esc 只关预览、面板隐藏时一并关闭
             try store.record(ClipSnapshot(items: [ClipItemSnapshot(representations: [ClipRepresentation(type: ClipType.plainText, data: Data("#3366CC".utf8))])]))
             panel.show()
@@ -2044,5 +2473,103 @@ enum SelfTest {
 private final class HitCounter: @unchecked Sendable {
     var value = 0
     var isReady = false
+}
+/// 自检用的假系统验证：按 `answer` 立即回答，`holds` 时挂起到 `release` 才回答。
+@MainActor
+final class FakeAuthenticator: PinboardAuthenticating {
+    var answer = true
+    var holds = false
+    private(set) var calls = 0
+    private var held: CheckedContinuation<Bool, Never>?
+    var isHolding: Bool { held != nil }
+
+    func authenticate(reason: String) async -> Bool {
+        calls += 1
+        guard holds else { return answer }
+        return await withCheckedContinuation { held = $0 }
+    }
+
+    /// 锁定界面里输入的密码：和系统验证框一样按 `answer`、`holds` 回答，另外计数。
+    private(set) var passwordChecks = 0
+    func verifyPassword(_ password: String) async -> Bool {
+        passwordChecks += 1
+        guard holds else { return answer }
+        return await withCheckedContinuation { held = $0 }
+    }
+
+    func release(_ value: Bool) {
+        held?.resume(returning: value)
+        held = nil
+    }
+
+    /// 假装有 Touch ID：锁定界面会放上指纹并开始等。
+    var biometrics = false
+    private(set) var embeddedStarts = 0
+    private(set) var embeddedCancels = 0
+    private var embeddedCompletion: (@MainActor (EmbeddedAuthenticationResult) -> Void)?
+
+    func makeEmbeddedAuthentication(reason: String) -> EmbeddedAuthentication? {
+        guard biometrics else { return nil }
+        return EmbeddedAuthentication(view: NSView(frame: NSRect(x: 0, y: 0, width: 40, height: 40)), begin: { [weak self] completion in
+            self?.embeddedStarts += 1
+            self?.embeddedCompletion = completion
+        }, cancel: { [weak self] in
+            self?.embeddedCancels += 1
+            self?.embeddedCompletion = nil
+        })
+    }
+
+    /// 模拟按下指纹的结果。
+    func finishEmbedded(_ result: EmbeddedAuthenticationResult) {
+        let completion = embeddedCompletion
+        embeddedCompletion = nil
+        completion?(result)
+    }
+}
+/// 自检用的假截图：不碰屏幕，记下调用次数。
+@MainActor
+final class FakeCapturer: WindowCapturing {
+    var hasPermission = true
+    private(set) var calls = 0
+    private(set) var requested = 0
+
+    func requestPermission() { requested += 1 }
+
+    func capture(pid: pid_t, maxDimension: CGFloat) async throws -> CGImage {
+        calls += 1
+        let context = CGContext(data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        return context.makeImage()!
+    }
+}
+
+/// 自检用的假模型：给出固定的结果，可设延迟和可用状态，记下调用次数。
+final class FakeClassifier: ContextClassifying, @unchecked Sendable {
+    let timeout = 4.0
+    private let lock = NSLock()
+    private var _status: SuggestionModelStatus = .ready
+    private var _delay: Double = 0
+    private var _calls = 0
+    let context: SuggestionContext
+
+    init(context: SuggestionContext) { self.context = context }
+
+    var modelStatus: SuggestionModelStatus {
+        get { lock.withLock { _status } }
+        set { lock.withLock { _status = newValue } }
+    }
+    var delay: Double {
+        get { lock.withLock { _delay } }
+        set { lock.withLock { _delay = newValue } }
+    }
+    var calls: Int { lock.withLock { _calls } }
+
+    func status() -> SuggestionModelStatus { modelStatus }
+
+    func classify(_ image: CGImage) async throws -> SuggestionContext {
+        let wait = lock.withLock { _calls += 1; return _delay }
+        if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+        return context
+    }
 }
 #endif

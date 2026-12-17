@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<title>建议按钮效果确认</title>
+<style>
+  body { margin: 0; font: 13px -apple-system, "PingFang SC", sans-serif; background: #1d1d22; color: #ddd; }
+  .wrap { display: flex; flex-wrap: wrap; gap: 18px; padding: 16px; align-items: flex-start; }
+  #stage { border-radius: 10px; cursor: default; display: block; }
+  .side { width: 300px; flex: none; }
+  h3 { margin: 14px 0 6px; font-size: 13px; color: #fff; }
+  label { display: grid; grid-template-columns: 96px 1fr 44px; align-items: center; gap: 6px; margin: 3px 0; }
+  label span:last-child { text-align: right; color: #aaa; font-variant-numeric: tabular-nums; }
+  input[type=range] { width: 100%; }
+  button, select { font: inherit; padding: 4px 10px; border-radius: 6px; border: 1px solid #555; background: #2c2c33; color: #eee; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
+  .orbs { display: flex; gap: 22px; padding: 0 16px 16px; align-items: flex-end; }
+  .orbs figure { margin: 0; text-align: center; }
+  .orbs canvas { background: #f4f1ec; border-radius: 8px; display: block; margin: 0 auto 4px; }
+  .orbs .dark canvas { background: #2a2a2e; }
+  .hint { color: #999; line-height: 1.6; margin: 0 16px 10px; }
+  pre { background: #111; padding: 8px; border-radius: 6px; white-space: pre-wrap; font-size: 11px; }
+</style>
+</head>
+<body>
+<p class="hint">点面板左上角的球：白光从中间那张卡片的轮廓生出，每次随机用左右、时钟、对角乱序、放射中的一种方式不规则地扩散（点“再来一次”换一次随机，右侧也能指定只看某一种），随后边缘走马灯亮起。按“退出”或点面板空白处恢复。右侧滑块实时生效；调好后点“复制参数”发给我。下面一排是三种褶皱方案在实际大小下的样子。</p>
+<div class="wrap">
+  <canvas id="stage"></canvas>
+  <div class="side">
+    <div class="row">
+      <button id="fire">点球（触发）</button><button id="again">再来一次（换随机）</button><button id="exit">退出</button>
+      <select id="theme"><option value="light">浅色面板</option><option value="dark">深色面板</option></select>
+    </div>
+    <h3>1 球的褶皱方案</h3>
+    <div class="row"><select id="variant"></select></div>
+    <h3>2 点击后的白光波纹</h3>
+    <div class="row"><select id="mode"><option value="random">扩散方式：每次随机</option><option value="0">只看：左右</option><option value="1">只看：时钟</option><option value="2">只看：对角乱序</option><option value="3">只看：放射</option></select><span id="modeNow" style="align-self:center;color:#aaa"></span></div>
+    <div id="rippleSliders"></div>
+    <h3>3 边缘走马灯</h3>
+    <div class="row"><select id="palette">
+      <option value="amber">琥珀（色卡）</option>
+      <option value="apple">彩色（橙粉紫蓝）</option>
+      <option value="amberRose">琥珀＋玫粉</option>
+    </select></div>
+    <div id="edgeSliders"></div>
+    <div class="row"><button id="copy">复制参数</button></div>
+    <pre id="out"></pre>
+  </div>
+</div>
+<div class="orbs" id="orbs"></div>
+
+<script>
+const ATLASES = /*ATLASES*/{};
+const VARIANT_NOTES = /*NOTES*/{};
+const FRAMES = 150, COLS = 15, ROWS = 10, CELL = 96;
+const CELL_PER_DIAMETER = 0.82 * 2.9 / 2;
+
+// ---- 参数 ----
+const P = {
+  rippleSpeed: 900, rippleWidth: 70, rippleBend: 10, rippleLight: 0.25, rippleEdge: 1.6, rippleIrreg: 0.6, rippleTail: 0.2, rippleLife: 1.3,
+  rippleSources: 3, rippleRandom: 0.6, rippleRings: 2, rippleGap: 1.7,
+  lineWidth: 1.4, lineLight: 1.2, glowWidth: 16, glowLight: 0.75, breathPeriod: 2.6, breathDepth: 0.45,
+  flowSpeed: 0.08, lumps: 0.5, fadeIn: 0.35,
+};
+const SPEC = {
+  ripple: [
+    ['rippleSpeed', '扩散速度', 300, 3000, 50, 'px/s'],
+    ['rippleWidth', '波浪宽度', 20, 200, 1, 'px'],
+    ['rippleSources', '放射的波源数（最多）', 1, 4, 1, '个'],
+    ['rippleRandom', '每次随机程度', 0, 1, 0.05, ''],
+    ['rippleIrreg', '前沿起伏', 0, 1, 0.05, ''],
+    ['rippleRings', '余波圈数', 0, 3, 1, '圈'],
+    ['rippleGap', '余波间距', 0.8, 4, 0.1, '倍宽'],
+    ['rippleEdge', '物体边缘发光', 0, 4, 0.05, ''],
+    ['rippleLight', '整体泛白', 0, 1, 0.05, ''],
+    ['rippleBend', '玻璃折射', 0, 40, 0.5, 'px'],
+    ['rippleTail', '波后余光', 0, 1, 0.05, ''],
+    ['rippleLife', '淡出时长', 0.3, 2.5, 0.05, 's'],
+  ],
+  edge: [
+    ['lineWidth', '亮线粗细', 0.3, 6, 0.1, 'px'],
+    ['lineLight', '亮线亮度', 0, 2, 0.05, ''],
+    ['glowWidth', '光晕宽度', 2, 60, 1, 'px'],
+    ['glowLight', '光晕亮度', 0, 1.5, 0.05, ''],
+    ['breathPeriod', '呼吸周期', 0.8, 6, 0.1, 's'],
+    ['breathDepth', '呼吸幅度', 0, 1, 0.05, ''],
+    ['flowSpeed', '流动速度', 0, 0.4, 0.01, '圈/s'],
+    ['lumps', '粗细起伏', 0, 1, 0.05, ''],
+    ['fadeIn', '亮起时长', 0.1, 1.5, 0.05, 's'],
+  ],
+};
+for (const [group, el] of [['ripple', 'rippleSliders'], ['edge', 'edgeSliders']]) {
+  const box = document.getElementById(el);
+  for (const [key, name, min, max, step, unit] of SPEC[group]) {
+    const l = document.createElement('label');
+    l.innerHTML = `<span>${name}</span><input type=range min=${min} max=${max} step=${step} value=${P[key]}><span></span>`;
+    const input = l.querySelector('input'), val = l.lastChild;
+    const show = () => { val.textContent = (+input.value).toString() + unit; };
+    input.oninput = () => { P[key] = +input.value; show(); dump(); };
+    show(); box.appendChild(l);
+  }
+}
+const variantSel = document.getElementById('variant');
+for (const k of Object.keys(ATLASES)) {
+  const o = document.createElement('option'); o.value = k; o.textContent = `${k}：${VARIANT_NOTES[k] || ''}`; variantSel.appendChild(o);
+}
+function dump() {
+  document.getElementById('out').textContent = JSON.stringify({ variant: variantSel.value, rippleMode: document.getElementById('mode').value, palette: palette.value, theme: theme.value, ...P }, null, 1);
+}
+const palette = document.getElementById('palette'), theme = document.getElementById('theme');
+palette.value = 'apple'; if (ATLASES.B) variantSel.value = 'B';  // 用户 2026-12-16 定：方案 B、彩色走马灯
+palette.onchange = dump; theme.onchange = () => { drawPanel(); dump(); }; variantSel.onchange = dump;
+document.getElementById('copy').onclick = () => navigator.clipboard?.writeText(document.getElementById('out').textContent);
+
+// ---- 面板（用 2D 画布画一块示意面板，当作贴图）----
+const W = 1040, H = 332, M = 30;   // 面板宽高、四周留白
+const stage = document.getElementById('stage');
+const dpr = Math.min(window.devicePixelRatio || 1, 2);
+stage.width = (W + 2 * M) * dpr; stage.height = (H + 2 * M) * dpr;
+stage.style.width = (W + 2 * M) + 'px'; stage.style.height = (H + 2 * M) + 'px';
+const panelCanvas = document.createElement('canvas');
+panelCanvas.width = stage.width; panelCanvas.height = stage.height;
+const ORB = { x: M + 24 + 17, y: M + 13 + 17, d: 28.5 };
+function rr(c, x, y, w, h, r) { c.beginPath(); c.roundRect(x, y, w, h, r); }
+function drawPanel() {
+  const c = panelCanvas.getContext('2d'); const dark = theme.value === 'dark';
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const g = c.createLinearGradient(0, 0, W + 2 * M, H + 2 * M);
+  g.addColorStop(0, dark ? '#20263a' : '#9fb7d8'); g.addColorStop(1, dark ? '#3a2433' : '#d9c1d6');
+  c.fillStyle = g; c.fillRect(0, 0, W + 2 * M, H + 2 * M);
+  rr(c, M, M, W, H, 28); c.fillStyle = dark ? 'rgba(38,38,42,0.92)' : 'rgba(246,246,248,0.9)'; c.fill();
+  // 工具栏：页签和搜索
+  const tabs = ['剪贴板历史', '常用', '代码', '链接'];
+  let x = M + 120; c.font = '13px -apple-system, "PingFang SC"';
+  tabs.forEach((t, i) => {
+    const w = c.measureText(t).width + 26;
+    rr(c, x, M + 17, w, 26, 13); c.fillStyle = i === 0 ? (dark ? '#4a4a52' : '#ffffff') : 'rgba(0,0,0,0)'; c.fill();
+    c.fillStyle = dark ? '#ddd' : '#333'; c.fillText(t, x + 13, M + 34); x += w + 6;
+  });
+  rr(c, M + W / 2 - 185, M + 15, 370, 30, 15); c.fillStyle = dark ? '#33333a' : '#e8e8ec'; c.fill();
+  c.fillStyle = dark ? '#888' : '#999'; c.fillText('搜索', M + W / 2 - 160, M + 35);
+  // 卡片
+  const side = 234, top = M + 60 + 8, colors = ['#3b82f6', '#f59e0b', '#10b981', '#8b5cf6', '#ef4444'];
+  for (let i = 0; i < 5; i++) {
+    const cx = M + 23 + i * (side + 22); if (cx + side > M + W) break;
+    c.save(); rr(c, cx, top, side, side, 16); c.clip();
+    c.fillStyle = dark ? '#1a1a1a' : '#ffffff'; c.fillRect(cx, top, side, side);
+    c.fillStyle = colors[i]; c.fillRect(cx, top, side, 52);
+    c.fillStyle = '#fff'; c.font = 'bold 13px -apple-system'; c.fillText(['文本', '图片', '代码', '链接', '文件'][i], cx + 12, top + 22);
+    c.font = '11px -apple-system'; c.fillText('刚刚', cx + 12, top + 40);
+    c.fillStyle = dark ? '#555' : '#d8d8de';
+    for (let k = 0; k < 7; k++) c.fillRect(cx + 12, top + 66 + k * 18, side - 24 - (k % 3) * 30, 8);
+    c.restore();
+  }
+  // 状态栏位置留给球（球单独画）
+}
+drawPanel();
+
+// ---- WebGL ----
+const gl = stage.getContext('webgl2', { premultipliedAlpha: true });
+const vs = `#version 300 es
+in vec2 a; out vec2 p; void main(){ p = a * 0.5 + 0.5; gl_Position = vec4(a, 0, 1); }`;
+const fs = `#version 300 es
+precision highp float;
+in vec2 p; out vec4 o;
+uniform sampler2D panel, atlas;
+uniform vec2 size;            // 画布大小（css px）
+uniform vec4 rect;            // 面板 x y w h
+uniform float radius;
+uniform vec2 orbC; uniform float orbD, orbScale, orbAlpha, frame;
+uniform float rT, rSpeed, rWidth, rBend, rLight, rTail, rLife, rEdge, rIrreg, rRings, rGap;
+uniform vec4 seeds[6];        // 波源：x y 起步延迟 速度倍数
+uniform int seedCount;
+uniform int mode;             // 0 左右 1 时钟 2 对角乱序 3 放射
+uniform vec3 clock;           // 时钟：起始角、方向（1 或 -1）、角速度
+uniform vec4 card;            // 中间那张卡片：中心 x y、半宽、半高
+uniform vec2 noiseOff;        // 每次点击随机的噪声偏移
+uniform float eOn, eT, lineW, lineL, glowW, glowL, bPeriod, bDepth, flow, lumps;
+uniform int pal;
+float sdRound(vec2 q, vec2 b, float r){ q = abs(q) - b + r; return length(max(q, 0.)) + min(max(q.x, q.y), 0.) - r; }
+float hash(float n){ return fract(sin(n) * 43758.5453); }
+float noise1(float x){ float i = floor(x), f = fract(x); f = f*f*(3.-2.*f); return mix(hash(i), hash(i+1.), f); }
+float hash2(vec2 v){ return fract(sin(dot(v, vec2(127.1, 311.7))) * 43758.5453); }
+float noise2(vec2 x){ vec2 i = floor(x), f = fract(x); f = f*f*(3.-2.*f);
+  return mix(mix(hash2(i), hash2(i + vec2(1,0)), f.x), mix(hash2(i + vec2(0,1)), hash2(i + vec2(1,1)), f.x), f.y); }
+float smin(float a, float b, float k){ float h = clamp(0.5 + 0.5 * (b - a) / k, 0., 1.); return mix(b, a, h) - k * h * (1. - h); }
+// 波浪前沿：中间那张卡片的轮廓慢慢外扩（起步时把卡片边缘照亮），再加几个随机波源（卡片轮廓上随机的点，
+// 各自的起步时间和速度不同）各扩一圈，圈与圈平滑地融在一起，所以每次的形状和方向都不一样。
+// 返回“离前沿多远”：负数在前沿里面（已经扫过），正数在外面。
+float front(vec2 q){
+  float f;
+  if (mode == 1) {
+    // 时钟：一道光以卡片中心为圆心转一圈扫过去，扫过的扇形同时向外扩张，前沿是一段跟着指针转的圆弧。
+    // 按扫过的弧长算离指针的距离，再和向外扩张的半径取较大的一个（两样都扫过才算扫过）。
+    vec2 v = q - card.xy; float len = length(v);
+    float rel = mod((atan(v.y, v.x) - clock.x) * clock.y, 6.2831853);
+    float hand = (rel - rT * clock.z) * max(len, 60.) * 0.6;
+    float grow = max(sdRound(q - card.xy, card.zw, 16.), 0.) - rT * rSpeed * 1.1;
+    f = -smin(-hand, -grow, rWidth);
+  } else {
+    // 其余三种：中间那张卡片的轮廓慢慢外扩（起步时把卡片边缘照亮），加上各自布置的波源
+    f = max(sdRound(q - card.xy, card.zw, 16.), 0.) - rT * rSpeed * (mode == 2 ? 0.3 : 0.55);
+  }
+  for (int i = 0; i < 6; i++) {
+    if (i >= seedCount) break;
+    float t = rT - seeds[i].z;
+    if (t <= 0.) continue;
+    f = smin(f, distance(q, seeds[i].xy) - t * rSpeed * seeds[i].w, rWidth * 1.2);
+  }
+  // 前沿起伏：大块的慢起伏 + 细碎的快起伏，噪声偏移每次点击随机
+  float big = (noise2(q * 0.007 + noiseOff) - 0.5) * 2.4;
+  float small = (noise2(q * 0.02 + noiseOff * 1.7 + rT * 0.6) - 0.5) * 0.9;
+  return f - (big + small) * rIrreg * rWidth;
+}
+// 时钟方式的两处遮挡，光和折射在这里淡到 0：
+// 起始线——扫过的和没扫过的区域在这里直接相接，两侧都要渐变到 0（只渐变一侧，系数本身在线上突变，折射会裂出一条缝）；
+// 转轴——指针方向在这里变化极快，会折射成一个旋涡。
+float clockSeam(vec2 q){
+  if (mode != 1) return 1.;
+  vec2 v = q - card.xy;
+  float rel = mod((atan(v.y, v.x) - clock.x) * clock.y, 6.2831853);
+  float seam = smoothstep(0., 0.7, rel) * (1. - smoothstep(6.2831853 - 0.7, 6.2831853, rel));
+  float pivot = smoothstep(card.z * 0.25, card.z * 0.9, length(v));
+  return seam * pivot;
+}
+// 主波 + 后面跟着的几圈渐弱的余波
+float waveBand(vec2 q){
+  float x = front(q) / rWidth, b = 0., a = 1.;
+  for (int j = 0; j < 4; j++) {
+    if (float(j) > rRings) break;
+    float y = x + float(j) * rGap;
+    b += a * exp(-y * y * 2.5);
+    a *= 0.45;
+  }
+  return b * clockSeam(q);
+}
+// 玻璃的“厚度”：波浪带里再叠一层起伏，取它的坡度当折射方向
+float glassHeight(vec2 q){ return waveBand(q) * (0.65 + 0.7 * noise2(q * 0.025 + rT * 0.5)); }
+float luma(vec2 q){ return dot(texture(panel, q / size).rgb, vec3(0.299, 0.587, 0.114)); }
+vec3 palette(float t){
+  t = fract(t);
+  if (pal == 0) { // 琥珀色卡
+    vec3 c[6] = vec3[](vec3(.945,.541,.051), vec3(.988,.710,.176), vec3(.988,.765,.365), vec3(.996,.831,.439), vec3(.992,.843,.573), vec3(.976,.882,.745));
+    float x = t * 6.; int i = int(x); float f = smoothstep(0., 1., fract(x)); return mix(c[i], c[(i+1)%6], f);
+  } else if (pal == 1) { // 彩色
+    vec3 c[5] = vec3[](vec3(1.,.55,.2), vec3(1.,.35,.6), vec3(.7,.35,1.), vec3(.3,.55,1.), vec3(.35,.85,1.));
+    float x = t * 5.; int i = int(x); float f = smoothstep(0., 1., fract(x)); return mix(c[i], c[(i+1)%5], f);
+  } else { // 琥珀＋玫粉
+    vec3 c[5] = vec3[](vec3(.945,.541,.051), vec3(.996,.78,.3), vec3(1.,.55,.55), vec3(.98,.45,.7), vec3(.99,.85,.6));
+    float x = t * 5.; int i = int(x); float f = smoothstep(0., 1., fract(x)); return mix(c[i], c[(i+1)%5], f);
+  }
+}
+vec4 orb(vec2 q){ // q: css px
+  float cell = orbD * ${CELL_PER_DIAMETER.toFixed(5)} * orbScale;
+  vec2 u = (q - orbC) / cell + 0.5;
+  if (any(lessThan(u, vec2(0))) || any(greaterThan(u, vec2(1)))) return vec4(0);
+  float f0 = floor(frame), f1 = mod(f0 + 1., ${FRAMES}.), t = frame - f0;
+  vec2 g0 = vec2(mod(f0, ${COLS}.), floor(f0 / ${COLS}.)), g1 = vec2(mod(f1, ${COLS}.), floor(f1 / ${COLS}.));
+  vec4 a = texture(atlas, (g0 + u) / vec2(${COLS}., ${ROWS}.));
+  vec4 b = texture(atlas, (g1 + u) / vec2(${COLS}., ${ROWS}.));
+  return mix(a, b, t) * orbAlpha;
+}
+void main(){
+  vec2 q = vec2(p.x, 1. - p.y) * size;            // css px，y 向下
+  vec2 center = rect.xy + rect.zw * 0.5;
+  float sd = sdRound(q - center, rect.zw * 0.5, radius);
+  // 1 白光波浪：一圈不规则的波浪从球心向外扩散。波浪经过的地方像隔着一层起伏的玻璃看（按玻璃坡度折射），
+  //   画面里物体的边缘（亮度变化大的地方）被照亮成白色，所以白光是顺着卡片、文字的轮廓长出来的。
+  float band = 0., behind = 0., life = 0., edgeLight = 0.;
+  if (rT >= 0.) {
+    life = clamp(1. - rT / rLife, 0., 1.);
+    band = waveBand(q) * life;
+    float f = front(q);
+    behind = (1. - smoothstep(-rWidth * 5., rWidth * 0.5, f)) * smoothstep(0., rWidth * 2., -f) * life * clockSeam(q);
+    vec2 e = vec2(2., 0.);
+    vec2 slope = vec2(glassHeight(q + e.xy) - glassHeight(q - e.xy), glassHeight(q + e.yx) - glassHeight(q - e.yx)) / 4.;
+    q -= slope * rBend * rWidth * 0.5 * life;
+    // 物体边缘：折射后位置上的亮度梯度（两个尺度，细的勾线、粗的发晕）
+    vec2 a = vec2(1.5, 0.), b = vec2(4., 0.);
+    float g1 = length(vec2(luma(q + a.xy) - luma(q - a.xy), luma(q + a.yx) - luma(q - a.yx)));
+    float g2 = length(vec2(luma(q + b.xy) - luma(q - b.xy), luma(q + b.yx) - luma(q - b.yx)));
+    edgeLight = clamp(g1 * 3. + g2 * 1.5, 0., 1.) * band;
+  }
+  vec4 base = texture(panel, q / size);           // 画布贴图第 0 行就是顶边
+  vec3 col = base.rgb;
+  vec4 ob = orb(q); col = col * (1. - ob.a) + ob.rgb;
+  float inPanel = 1. - smoothstep(-1., 1., sd);   // smoothstep 的上下界不能反着写，结果未定义
+  col = mix(col, vec3(1.), clamp((band * rLight + behind * rTail * 0.3 + edgeLight * rEdge) * inPanel, 0., 1.));
+  // 2 边缘走马灯：贴边一条细亮线 + 往里的柔光，颜色沿边流动，粗细和亮度起伏（呼吸）
+  if (eOn > 0.) {
+    float e = max(-sd, 0.);                         // 离边的距离（面板内）
+    float ang = atan(q.y - center.y, (q.x - center.x) * rect.w / rect.z) / 6.2831853 + 0.5;
+    float breath = 1. - bDepth * (0.5 + 0.5 * sin(6.2831853 * eT / bPeriod));
+    float lump = mix(1., 0.45 + 1.1 * noise1(ang * 9. + eT * 0.7) , lumps);
+    float lump2 = mix(1., 0.6 + 0.8 * noise1(ang * 4. - eT * 0.45 + 7.), lumps);
+    float w = glowW * breath * lump * lump2;
+    float glow = exp(-e / max(w, 0.5)) * glowL * (0.55 + 0.45 * breath);
+    float line = exp(-e / max(lineW, 0.2)) * lineL;
+    vec3 c1 = palette(ang + eT * flow);
+    vec3 c2 = palette(ang * 2. - eT * flow * 1.3 + 0.37);
+    vec3 ec = mix(c1, c2, 0.35 * noise1(ang * 6. + eT));
+    vec3 lightC = mix(ec, vec3(1.), 0.25);           // 亮线比光晕略亮
+    // 直接把光的颜色盖上去（滤色叠加在浅色面板上看不见）
+    col = mix(col, ec, clamp(glow * eOn * inPanel, 0., 1.));
+    col = mix(col, lightC, clamp(line * eOn * inPanel, 0., 1.));
+  }
+  o = vec4(min(col, 1.), 1.);
+}`;
+function shader(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw gl.getShaderInfoLog(s); return s; }
+const prog = gl.createProgram();
+gl.attachShader(prog, shader(gl.VERTEX_SHADER, vs)); gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(prog); gl.useProgram(prog);
+const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+const loc = gl.getAttribLocation(prog, 'a'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+const U = n => gl.getUniformLocation(prog, n);
+function texFrom(src, unit) {
+  const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+const panelTex = texFrom(panelCanvas, 0);
+const atlasImgs = {}, atlasTex = {};
+for (const [k, url] of Object.entries(ATLASES)) {
+  const img = new Image(); img.src = url; atlasImgs[k] = img;
+  img.onload = () => { atlasTex[k] = texFrom(img, 1); makeOrbFigures(); };
+}
+gl.uniform1i(U('panel'), 0); gl.uniform1i(U('atlas'), 1);
+
+// ---- 状态 ----
+let playhead = 0, last = performance.now() / 1000, clickAt = -1, edgeAt = -1, exitAt = -1, orbGone = false, orbPop = -1;
+let hover = 0, hoverTarget = 0;
+// 中间那张卡片（示意面板里横向最靠近中间的一张）
+const CARD = { x: M + 23 + 256 + 117, y: M + 68 + 117, hw: 117, hh: 117 };
+let seeds = new Float32Array(24), seedCount = 0, noiseOff = [0, 0], mode = 0, clockArgs = [0, 1, 7];
+const MODES = ['左右', '时钟', '对角乱序', '放射'];
+function randomize() {
+  const r = P.rippleRandom, rnd = (a, b) => a + Math.random() * (b - a);
+  const pick = document.getElementById('mode').value;
+  mode = pick === 'random' ? Math.floor(Math.random() * MODES.length) : +pick;
+  document.getElementById('modeNow').textContent = '这次：' + MODES[mode];
+  seedCount = 0;
+  const add = (x, y, delay, speed) => { seeds.set([x, y, delay, speed], seedCount * 4); seedCount++; };
+  if (mode === 0) {
+    // 左右：卡片左右两边中段各一个波源，高低、早晚稍有差别
+    for (const side of [-1, 1]) add(CARD.x + side * CARD.hw, CARD.y + rnd(-0.5, 0.5) * CARD.hh * r, rnd(0, 0.08) * r, 1 + rnd(-0.15, 0.15) * r);
+  } else if (mode === 1) {
+    // 时钟：起始角随机，顺时针或逆时针，约 0.9 秒转一圈
+    clockArgs = [rnd(0, Math.PI * 2), Math.random() < 0.5 ? 1 : -1, (Math.PI * 2 / 0.9) * (P.rippleSpeed / 900) * (1 + rnd(-0.2, 0.2) * r)];
+  } else if (mode === 2) {
+    // 对角乱序：沿对角线（多数是左下—右上，偶尔另一条）随机散布几个波源，各自先后起步
+    const d = Math.random() < 0.7 ? [1, -1] : [1, 1], n = Math.hypot(d[0], d[1]);
+    const count = 3 + Math.floor(Math.random() * 3);
+    for (let i = 0; i < count; i++) {
+      const along = rnd(-1.6, 1.6) * CARD.hw, across = rnd(-0.35, 0.35) * CARD.hw;
+      add(CARD.x + (d[0] * along - d[1] * across) / n, CARD.y + (d[1] * along + d[0] * across) / n, rnd(0, 0.3), 0.8 + rnd(0, 0.4));
+    }
+  } else {
+    // 放射：卡片轮廓上随机几个点
+    const count = Math.max(1, Math.round(rnd(1, P.rippleSources)));
+    for (let i = 0; i < count; i++) {
+      const per = 4 * 2 * CARD.hw, k = Math.random() * per, side = Math.floor(k / (2 * CARD.hw)), u = (k % (2 * CARD.hw)) - CARD.hw;
+      let x = CARD.x, y = CARD.y;
+      if (side === 0) { x += u; y -= CARD.hh; } else if (side === 1) { x += CARD.hw; y += u; } else if (side === 2) { x -= u; y += CARD.hh; } else { x -= CARD.hw; y -= u; }
+      const ang = Math.random() * Math.PI * 2, out = rnd(0, 24) * r;
+      add(x + Math.cos(ang) * out, y + Math.sin(ang) * out, rnd(0, 0.2) * r, 1 + rnd(-0.35, 0.35) * r);
+    }
+  }
+  noiseOff = [rnd(0, 100), rnd(0, 100)];
+}
+function fire() { if (orbGone) return; randomize(); clickAt = now(); edgeAt = clickAt + 0.12; exitAt = -1; orbGone = true; }
+function exit() { if (!orbGone) return; exitAt = now(); orbGone = false; orbPop = now() + 0.25; clickAt = -1; }
+function now() { return performance.now() / 1000; }
+document.getElementById('fire').onclick = fire;
+document.getElementById('exit').onclick = exit;
+document.getElementById('again').onclick = () => { exit(); setTimeout(fire, 450); };
+stage.onmousemove = e => { const r = stage.getBoundingClientRect(); const x = e.clientX - r.left, y = e.clientY - r.top; hoverTarget = Math.hypot(x - ORB.x, y - ORB.y) < 17 && !orbGone ? 1 : 0; stage.style.cursor = hoverTarget ? 'pointer' : 'default'; };
+stage.onclick = e => { const r = stage.getBoundingClientRect(); const x = e.clientX - r.left, y = e.clientY - r.top; if (Math.hypot(x - ORB.x, y - ORB.y) < 17) fire(); else exit(); };
+
+function frameLoop() {
+  const t = now(), dt = Math.min(t - last, 0.1); last = t;
+  hover += (hoverTarget - hover) * Math.min(1, dt * 12);
+  playhead = (playhead + dt * 30 * (1 + 0.6 * hover)) % FRAMES;
+  gl.viewport(0, 0, stage.width, stage.height);
+  gl.uniform2f(U('size'), W + 2 * M, H + 2 * M);
+  gl.uniform4f(U('rect'), M, M, W, H); gl.uniform1f(U('radius'), 28);
+  // 球：点击后缩小淡出；退出后弹回
+  let scale = 1 + 0.07 * hover, alpha = 1;
+  if (orbGone && clickAt >= 0) { const k = Math.min((t - clickAt) / 0.32, 1); scale *= 1 + 0.1 * Math.sin(k * Math.PI) - 0.8 * k * k; alpha = 1 - Math.max(0, (k - 0.35) / 0.65); }
+  if (!orbGone && orbPop >= 0) { const k = Math.min(Math.max((t - orbPop) / 0.38, 0), 1); scale *= k < 0.55 ? 0.25 + 0.87 * (k / 0.55) : 1.12 - 0.12 * Math.sin((k - 0.55) / 0.45 * Math.PI / 2); alpha = k > 0 ? 1 : 0; }
+  gl.uniform2f(U('orbC'), ORB.x, ORB.y); gl.uniform1f(U('orbD'), ORB.d); gl.uniform1f(U('orbScale'), scale); gl.uniform1f(U('orbAlpha'), alpha);
+  gl.uniform1f(U('frame'), playhead);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, atlasTex[variantSel.value] || null);
+  gl.uniform1f(U('rT'), clickAt >= 0 ? t - clickAt : -1);
+  gl.uniform4fv(U('seeds'), seeds); gl.uniform1i(U('seedCount'), seedCount); gl.uniform1i(U('mode'), mode); gl.uniform3f(U('clock'), clockArgs[0], clockArgs[1], clockArgs[2]); gl.uniform4f(U('card'), CARD.x, CARD.y, CARD.hw, CARD.hh);
+  gl.uniform2f(U('noiseOff'), noiseOff[0], noiseOff[1]); gl.uniform1f(U('rRings'), P.rippleRings); gl.uniform1f(U('rGap'), P.rippleGap);
+  gl.uniform1f(U('rEdge'), P.rippleEdge); gl.uniform1f(U('rIrreg'), P.rippleIrreg); gl.uniform1f(U('rSpeed'), P.rippleSpeed); gl.uniform1f(U('rWidth'), P.rippleWidth); gl.uniform1f(U('rBend'), P.rippleBend);
+  gl.uniform1f(U('rLight'), P.rippleLight); gl.uniform1f(U('rTail'), P.rippleTail); gl.uniform1f(U('rLife'), P.rippleLife);
+  let eOn = 0;
+  if (edgeAt >= 0) { eOn = Math.min(Math.max((t - edgeAt) / P.fadeIn, 0), 1); if (exitAt >= 0) eOn *= Math.max(0, 1 - (t - exitAt) / 0.3); }
+  if (exitAt >= 0 && t - exitAt > 0.3) { edgeAt = -1; }
+  gl.uniform1f(U('eOn'), eOn); gl.uniform1f(U('eT'), edgeAt >= 0 ? t - edgeAt : 0);
+  gl.uniform1f(U('lineW'), P.lineWidth); gl.uniform1f(U('lineL'), P.lineLight); gl.uniform1f(U('glowW'), P.glowWidth); gl.uniform1f(U('glowL'), P.glowLight);
+  gl.uniform1f(U('bPeriod'), P.breathPeriod); gl.uniform1f(U('bDepth'), P.breathDepth); gl.uniform1f(U('flow'), P.flowSpeed); gl.uniform1f(U('lumps'), P.lumps);
+  gl.uniform1i(U('pal'), ['amber', 'apple', 'amberRose'].indexOf(palette.value));
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, panelTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, panelCanvas);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  drawOrbFigures();
+  requestAnimationFrame(frameLoop);
+}
+
+// ---- 下面一排：各方案按实际大小（1 倍、2 倍屏）和放大 4 倍 ----
+let figs = [];
+function makeOrbFigures() {
+  const box = document.getElementById('orbs'); box.innerHTML = ''; figs = [];
+  for (const k of Object.keys(ATLASES)) {
+    if (!atlasImgs[k].complete) continue;
+    for (const [label, px, cls] of [['实际大小', 1, ''], ['深色', 1, 'dark'], ['放大 4 倍', 4, '']]) {
+      const f = document.createElement('figure'); f.className = cls;
+      const side = Math.round(ORB.d * CELL_PER_DIAMETER * px + 8);
+      const c = document.createElement('canvas'); c.width = side * dpr; c.height = side * dpr; c.style.width = side + 'px'; c.style.height = side + 'px';
+      f.appendChild(c); f.appendChild(document.createTextNode(`${k} ${label}`)); box.appendChild(f);
+      figs.push({ k, c, px });
+    }
+  }
+}
+function drawOrbFigures() {
+  const f0 = Math.floor(playhead);
+  for (const { k, c, px } of figs) {
+    const x = c.getContext('2d'); x.clearRect(0, 0, c.width, c.height);
+    const s = ORB.d * CELL_PER_DIAMETER * px * dpr, o = (c.width - s) / 2;
+    x.imageSmoothingQuality = 'high';
+    x.drawImage(atlasImgs[k], (f0 % COLS) * CELL, Math.floor(f0 / COLS) * CELL, CELL, CELL, o, o, s, s);
+  }
+}
+dump();
+requestAnimationFrame(frameLoop);
+</script>
+</body>
+</html>

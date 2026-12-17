@@ -11,10 +11,13 @@ class ClipPanel: NSPanel {
     /// ⌘F：第一次展开搜索，搜索中再按一次打开筛选。不论焦点在哪都要生效。
     var onSettings: (() -> Void)?
     var onCommandF: (() -> Void)?
+    /// ⌘G：定位原列表。搜索框和卡片区都要生效，排在文本框自己的处理（查找下一个）之前。返回 true 表示已处理。
+    var onCommandG: (() -> Bool)?
     var onNavigationKey: ((NSEvent) -> Bool)?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if onNavigationKey?(event) == true { return true }
+        if event.shortcutFlags == .command, event.keyCode == 5, onCommandG?() == true { return true }
         if super.performKeyEquivalent(with: event) { return true }
         let flags = event.shortcutFlags
         if flags == .command, event.keyCode == 3, let onCommandF {
@@ -528,9 +531,47 @@ final class PanelController: NSObject {
     private var renameField: NSTextField?
     private var renamingID: ClipSummary.ID?
     private var pinboards: [Pinboard] = []
+    /// 这次显示面板期间验证解锁过的 Pinboard（技术设计“锁定收藏板”）。只在内存里，面板收起、⇧⌘L、锁屏或睡眠时清空。
+    private var unlockedPinboardIDs: Set<Pinboard.ID> = []
+    /// 系统验证（Touch ID 或密码）。自检换成假的实现。
+    var authenticator: PinboardAuthenticating = SystemPinboardAuthenticator()
+    /// 每次发起验证、清空解锁都加一：验证回来时已不是最新的一次就作废。
+    private var authRequest = 0
+    /// 正在等的那次验证；它回来时才恢复失焦收起等状态。
+    private var pendingAuth: Int?
+    /// 最近一次弹系统验证框的请求。验证框关掉后的焦点宽限只由它结束。
+    private var dialogAuth: Int?
+    private let lockedView = LockedPinboardView()
+    /// 锁定界面里正在等的指纹验证，以及它对应的 Pinboard。离开这块板、面板收起、改用密码时结束。
+    private var embeddedAuth: EmbeddedAuthentication?
+    private var embeddedBoardID: Pinboard.ID?
+    /// 锁定界面上次显示的是哪块板：换了板就把密码框收回去。
+    private var lockedViewBoardID: Pinboard.ID?
+    /// 锁定 Pinboard 前的说明和确认。自检里换掉。
+    lazy var confirmLock: (Pinboard) -> Bool = { [weak self] in self?.askBeforeLocking($0) ?? false }
+    /// 锁定了一个 Pinboard 之后调用：Stack 里属于它的条目要清掉。
+    var onPinboardLocked: (() -> Void)?
+    /// 智能剪贴板（技术设计“智能剪贴板”）。自检换掉其中的截图、模型和预检。
+    let suggestions: SuggestionsCoordinator
+    /// 正在显示建议：列表是建议结果，不是历史或 Pinboard。
+    private var isShowingSuggestions = false
+    /// 建议模式一直保持到用户点页签、搜索或关掉建议为止：收起面板（包括粘贴后）再唤起时直接进入建议（原版如此）。只在内存里。
+    /// 面板左上角的液态水滴按钮，和盖在玻璃里的光效（照原版逐帧还原）。
+    private let orb = IntelligenceOrbView()
+    private let glow = IntelligenceGlowView()
+    /// 铺光时盖在列表上的卡片快照，随光从左往右淡出。
+    /// 粘贴泛光期间等着收起面板的那次粘贴；期间再按回车不重复粘贴。
+    private var bloomingPaste = false
+    /// 按设置里选的方式生成识别实现。自检里换成假的。
+    var classifierFactory: (SuggestionProvider) -> ContextClassifying = { $0.makeClassifier() }
+    /// 第一次点“建议”且还没有屏幕录制权限时的说明。返回 true 表示用户要去授权。自检里换掉。
+    lazy var confirmScreenAccess: () -> Bool = { [weak self] in self?.askForScreenAccess() ?? false }
 
     private var visibleClips: [ClipSummary] = []
     private var hasMore = false
+    /// `visibleClips[0]` 在整个列表里的位次。平时为 0；定位原列表（⌘G）后从列表中间开始显示，
+    /// 这时向前、向后都可以继续加载，刷新也以当前这一段为准，不跳回开头。
+    private var windowStart = 0
     /// 列表每次整体重载或清空就加一。延后执行的分页加载据此判断自己是否已经过时。
     private var dataGeneration = 0
     private static let pageSize = 50
@@ -579,6 +620,8 @@ final class PanelController: NSObject {
     init(store: HistoryStore, preferences: AppPreferences = .shared) {
         self.preferences = preferences
         self.store = store
+        suggestions = SuggestionsCoordinator(store: store, capturer: ScreenWindowCapturer(), classifier: preferences.suggestionProvider.makeClassifier(),
+                                             preflight: SuggestionPreflight(ignoredBundleIDs: preferences.ignoredBundleIDs))
         panel = ClipPanel(
             contentRect: NSRect(x: 0, y: 0, width: 1200, height: PanelMetrics.windowHeight),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -592,9 +635,15 @@ final class PanelController: NSObject {
                                                           name: NSWorkspace.didActivateApplicationNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(displayOptionsDidChange),
                                                           name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+        // 锁屏、睡眠、切换用户时清掉临时解锁的 Pinboard。
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(systemWillLock), name: name, object: nil)
+        }
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(systemWillLock), name: .init("com.apple.screenIsLocked"), object: nil)
         WindowSharing.apply(to: panel, preferences: preferences)
         configurePanel()
         buildContent()
+        suggestions.onState = { [weak self] in self?.suggestionStateDidChange($0) }
     }
 
     // MARK: 显示与隐藏
@@ -636,6 +685,8 @@ final class PanelController: NSObject {
         filterPanel.sync(filter)
         searchBar.setTokens([])
         toolbar.isSearching = false
+        // 每次唤起都是普通列表：建议只属于点下软胶球的那一次，收起面板就结束（用户 2026-12-16 定，原版会保持建议模式）。
+        refreshSuggestionButton()
         reloadPinboards()
         reload(selectFirst: true)
 
@@ -651,6 +702,7 @@ final class PanelController: NSObject {
         panel.makeFirstResponder(collectionView)
         slideContent(from: -frame.height, to: 0, duration: PanelMetrics.showDuration, timing: PanelMetrics.showTiming, completion: nil)
         startTimeRefresh()
+        if !isShowingSuggestions, !orb.isHidden || canSuggest { showOrbIdle(delay: 0.15) }
     }
 
     /// 让窗口内容沿纵向滑动。开启“减弱动态效果”时直接到位。
@@ -720,6 +772,12 @@ final class PanelController: NSObject {
         timeRefreshTimer?.invalidate()
         timeRefreshTimer = nil
         isHiding = true
+        // 离开面板就重新上锁（原版“离开后上锁”）。粘贴等收起后的动作用的是收起前选好的条目，不受影响。
+        relockAll()
+        stopEmbeddedAuth()
+        // 建议随面板结束：进行中的请求作废，截图和模型会话随之释放；下次唤起是普通列表。
+        leaveSuggestions()
+        glow.hide(animated: false)
         hideCompletions = completion.map { [$0] } ?? []
         let token = presentation
 
@@ -737,6 +795,7 @@ final class PanelController: NSObject {
         panel.orderOut(nil)
         // 隐藏后不保留列表数据，下次显示时重新查询；还没回来的查询结果作废。
         visibleClips = []
+        windowStart = 0
         dataGeneration += 1
         queryGeneration += 1
         queryTask = nil
@@ -869,6 +928,7 @@ final class PanelController: NSObject {
                                 withIdentifier: DropIndicatorView.identifier)
         panel.onSettings = { [weak self] in self?.onSettings?() }
         panel.onNavigationKey = { [weak self] in self?.handleNavigationKey($0) ?? false }
+        panel.onCommandG = { [weak self] in self?.revealSelection() ?? false }
         collectionView.keyHandler = { [weak self] in self?.handleKey($0) ?? false }
         collectionView.menuHandler = { [weak self] in self?.contextMenu(forItemAt: $0) }
         collectionView.focusedIndex = { [weak self] in self?.selectedIndex }
@@ -955,15 +1015,29 @@ final class PanelController: NSObject {
         statusStack.orientation = .horizontal
         statusStack.alignment = .centerY
         statusStack.spacing = 8
+        // 水滴在最前面（原版在面板左上角），暂停图标和拖上缘时的高度数值排在它右边，互不重叠。
+        statusStack.addArrangedSubview(orb)
         statusStack.addArrangedSubview(pauseIndicator)
         statusStack.addArrangedSubview(heightLabel)
         statusStack.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(statusStack)
+        // 光效盖在卡片上面、工具栏和状态区下面：同级图层按 zPosition 排，光效不接收鼠标。
+        glow.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(glow, positioned: .above, relativeTo: scrollView)
+        glow.layer?.zPosition = 5
+        for view in [toolbar, statusStack] as [NSView] {
+            view.wantsLayer = true
+            view.layer?.zPosition = 10
+        }
 
         emptyLabel.font = .systemFont(ofSize: 15)
         emptyLabel.textColor = .secondaryLabelColor
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(emptyLabel)
+        lockedView.isHidden = true
+        lockedView.translatesAutoresizingMaskIntoConstraints = false
+        lockedView.onSubmitPassword = { [weak self] in self?.unlockWithPassword($0) }
+        content.addSubview(lockedView)
 
         // 顶边不留边距：原版的玻璃顶到窗口上缘（对原版截图量过，工具栏中心距玻璃顶 30）。拖上缘时临时改成窗口扩展出的高度。
         let glassTop = glass.topAnchor.constraint(equalTo: root.topAnchor)
@@ -1004,12 +1078,21 @@ final class PanelController: NSObject {
 
             emptyLabel.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
             emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
+            glow.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            glow.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            glow.topAnchor.constraint(equalTo: content.topAnchor),
+            glow.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            lockedView.leadingAnchor.constraint(equalTo: scrollView.leadingAnchor),
+            lockedView.trailingAnchor.constraint(equalTo: scrollView.trailingAnchor),
+            lockedView.topAnchor.constraint(equalTo: scrollView.topAnchor),
+            lockedView.bottomAnchor.constraint(equalTo: scrollView.bottomAnchor),
         ])
     }
 
     private func refreshTips() {
-        let visible = preferences.visibleTips(isTrusted: DirectPastePermission.isTrusted,
-                                               loginEnabled: SettingsActions.isLoginEnabled)
+        // 显示建议时不放提示卡片（原版只有建议）。
+        let visible = isShowingSuggestions ? [] : preferences.visibleTips(isTrusted: DirectPastePermission.isTrusted,
+                                                                         loginEnabled: SettingsActions.isLoginEnabled)
             .filter { !tipsClosedForThisShow.contains($0) }
         guard displayedTips != visible else {
             // 提示没变也重画一次，系统外观或增强对比度可能在面板关着时改过。
@@ -1279,14 +1362,22 @@ final class PanelController: NSObject {
             pendingBackgroundReload = true
             return
         }
+        if isShowingSuggestions {
+            // 显示建议期间，后台刷新（新复制等）不替换建议；搜索、换列表等主动操作离开建议。
+            if background { return }
+            leaveSuggestions()
+        }
         queryGeneration += 1
         let generation = queryGeneration
         // 刷新时保持已加载的条数，避免滚动位置跳回开头。
         let count = selectFirst ? Self.pageSize : max(visibleClips.count, Self.pageSize)
+        // 从列表中间开始显示时，刷新以当前这一段的第一条（不在了就依次往后找）为开头，而不是从头取。
+        if selectFirst { windowStart = 0 }
+        let anchors = windowStart > 0 ? visibleClips.map(\.id) : []
         let query = currentQuery()
         let store = store
         queryTask = Task { [weak self] in
-            let fetched = await Self.fetch(store: store, query: query, limit: count + 1, offset: 0)
+            let (offset, fetched) = await Self.fetchWindow(store: store, query: query, anchors: anchors, limit: count + 1)
             guard let self, generation == self.queryGeneration else { return }
             self.queryTask = nil
             // 查询途中用户按下了卡片：结果作废，手势结束后重查。
@@ -1294,6 +1385,7 @@ final class PanelController: NSObject {
                 self.pendingBackgroundReload = true
                 return
             }
+            self.windowStart = offset
             self.apply(fetched, count: count, selectFirst: selectFirst, scroll: selectFirst || scrollToSelection)
         }
     }
@@ -1323,6 +1415,7 @@ final class PanelController: NSObject {
         let isFiltering = !searchField.stringValue.isEmpty || !filter.isEmpty
         emptyLabel.stringValue = isFiltering ? String(localized: "无结果") : (scope == .history ? String(localized: "历史记录为空") : String(localized: "Pinboard 为空"))
         searchBar.refreshClearButton()
+        updateLockedView()
 
         let keptAll = selectFirst ? nil : allSelectedIDs
         if selectFirst || !visibleClips.contains(where: { $0.id == selectedID }) {
@@ -1443,6 +1536,7 @@ final class PanelController: NSObject {
     private func currentQuery() -> ClipQuery {
         var query = ClipQuery(scope: scope, text: searchField.stringValue)
         filter.apply(to: &query)
+        query.unlockedPinboardIDs = unlockedPinboardIDs
         return query
     }
 
@@ -1455,6 +1549,22 @@ final class PanelController: NSObject {
                 return []
             }
         }.value
+    }
+
+    /// 以 `anchors` 里第一条仍在列表中的记录为开头取一页；没有锚点或锚点都不在了，从头取。
+    nonisolated private static func fetchWindow(store: HistoryStore, query: ClipQuery, anchors: [ClipSummary.ID],
+                                                limit: Int) async -> (offset: Int, clips: [ClipSummary]) {
+        guard !anchors.isEmpty else { return (0, await fetch(store: store, query: query, limit: limit, offset: 0)) }
+        let page = await Task.detached(priority: .userInitiated) {
+            do {
+                return try Log.measure("query") { try store.page(anchoredAt: anchors, matching: query, limit: limit) }
+            } catch {
+                Log.panel.error("查询历史失败: \(String(describing: error))")
+                return nil
+            }
+        }.value
+        if let page { return page }
+        return (0, await fetch(store: store, query: query, limit: limit, offset: 0))
     }
 
     /// 等列表查询回来再执行：搜索后立即按回车、⌘数字等，作用的必须是新结果而不是旧列表。
@@ -1477,14 +1587,15 @@ final class PanelController: NSObject {
         loadingMore = true
         let generation = queryGeneration
         let start = visibleClips.count
+        let offset = windowStart + start
         let query = currentQuery()
         let store = store
         Task { [weak self] in
-            let fetched = await Self.fetch(store: store, query: query, limit: Self.pageSize + 1, offset: start)
+            let fetched = await Self.fetch(store: store, query: query, limit: Self.pageSize + 1, offset: offset)
             guard let self else { return }
             self.loadingMore = false
             // 等待期间列表被重载或改变过，这一页就不再适用。
-            guard generation == self.queryGeneration, self.visibleClips.count == start,
+            guard generation == self.queryGeneration, self.visibleClips.count == start, self.windowStart + start == offset,
                   self.collectionView.numberOfItems(inSection: 0) == start else { return }
             self.hasMore = fetched.count > Self.pageSize
             let known = Set(self.visibleClips.map(\.id))
@@ -1493,6 +1604,48 @@ final class PanelController: NSObject {
             self.visibleClips.append(contentsOf: page)
             self.collectionView.insertItems(at: Set((start..<self.visibleClips.count).map { IndexPath(item: $0, section: 0) }))
             // 整表选中时，新加载的卡片也显示为选中。
+            if self.allSelectedIDs != nil { self.applySelection(scroll: false) }
+        }
+    }
+
+    /// 从列表中间开始显示时（定位原列表之后），选中或滚动接近第一张卡片就在后台取前一页，插到前面。
+    /// 插入后按原来第一张卡片的新位置平移视口，屏幕上的卡片不动。
+    private func loadPreviousIfNeeded(near index: Int) {
+        guard windowStart > 0, !loadingMore, queryTask == nil, index < 10, let first = visibleClips.first?.id,
+              collectionView.numberOfSections == 1, collectionView.numberOfItems(inSection: 0) == visibleClips.count else { return }
+        loadingMore = true
+        let generation = queryGeneration
+        let start = windowStart, count = visibleClips.count
+        let limit = min(Self.pageSize, start)
+        let query = currentQuery()
+        let store = store
+        Task { [weak self] in
+            let fetched = await Self.fetch(store: store, query: query, limit: limit, offset: start - limit)
+            guard let self else { return }
+            self.loadingMore = false
+            guard generation == self.queryGeneration, self.windowStart == start, self.visibleClips.count == count,
+                  self.visibleClips.first?.id == first, self.collectionView.numberOfItems(inSection: 0) == count else { return }
+            self.windowStart = start - limit
+            let known = Set(self.visibleClips.map(\.id))
+            let page = fetched.filter { !known.contains($0.id) }
+            guard !page.isEmpty else { return }
+            let anchorBefore = self.collectionView.layoutAttributesForItem(at: IndexPath(item: 0, section: 0))?.frame.minX
+            self.visibleClips.insert(contentsOf: page, at: 0)
+            // 序号整体后移：还没执行的 willDisplay 回调按旧序号算，作废。
+            self.dataGeneration += 1
+            self.collectionView.insertItems(at: Set((0..<page.count).map { IndexPath(item: $0, section: 0) }))
+            self.collectionView.layoutSubtreeIfNeeded()
+            if let anchorBefore,
+               let anchorAfter = self.collectionView.layoutAttributesForItem(at: IndexPath(item: page.count, section: 0))?.frame.minX {
+                let shift = anchorAfter - anchorBefore
+                // 正在进行的滚动动画一起平移，继续滚向同一张卡片。
+                if var running = self.cardScroll {
+                    running.from += shift
+                    running.to += shift
+                    self.cardScroll = running
+                }
+                self.setCardScrollX(self.scrollView.contentView.bounds.minX + shift)
+            }
             if self.allSelectedIDs != nil { self.applySelection(scroll: false) }
         }
     }
@@ -1577,7 +1730,7 @@ final class PanelController: NSObject {
             filterPanel.close()
         } else {
             let apps = (try? store.sourceApps()) ?? []
-            filterPanel.show(above: searchBar.filterAnchor, bar: searchBar, in: panel, state: filter, apps: apps, pinboards: pinboards)
+            filterPanel.show(above: searchBar.filterAnchor, bar: searchBar, in: panel, state: filter, apps: apps, pinboards: pinboards.filter { !$0.isLocked })
         }
     }
 
@@ -1612,7 +1765,13 @@ final class PanelController: NSObject {
         let menu = NSMenu()
         let targetName = targetApp?.localizedName ?? String(localized: "当前应用")
         let plainModifier = preferences.keyboardSettings.plainText.flags
-        // 原版把打开和在 Finder 中显示放在最上面一组。
+        // 原版最上面一组是“在剪贴板中显示”等定位项（带 ⌘G），之后才是打开、粘贴。
+        let reveal = revealMenuItems(for: clip)
+        if !reveal.isEmpty {
+            reveal.forEach(menu.addItem)
+            menu.addItem(.separator())
+        }
+        // 原版把打开和在 Finder 中显示放在定位项下面一组。
         if clip.kind == .link || clip.kind == .file {
             let target = clip.kind == .file ? existingFiles(of: clip).first : URL(string: clip.previewText.trimmingCharacters(in: .whitespacesAndNewlines))
             let opener = target.flatMap { NSWorkspace.shared.defaultApplicationName(for: $0) }
@@ -1626,9 +1785,11 @@ final class PanelController: NSObject {
         menu.addItem(ClosureMenuItem(String(localized: "粘贴到 \(targetName)")) { [weak self] in self?.paste(clips, plainText: false) }.shortcut("\r"))
         menu.addItem(ClosureMenuItem(String(localized: "以纯文本粘贴")) { [weak self] in self?.paste(clips, plainText: true) }.shortcut("\r", plainModifier))
         menu.addItem(ClosureMenuItem(String(localized: "复制")) { [weak self] in self?.paste(clips, plainText: false, direct: false) }.shortcut("c", .command))
-        menu.addItem(stackMenuItem(for: clips))
+        // 锁定 Pinboard 里的条目只能在面板里复制或粘贴：不加入 Stack、不编辑、不分享（编辑窗口在面板收起后才打开，那时已重新上锁）。
+        let hasLocked = clips.contains(where: \.isLocked)
+        if !hasLocked { menu.addItem(stackMenuItem(for: clips)) }
         menu.addItem(.separator())
-        if [.text, .link, .color, .image].contains(clip.kind) {
+        if [.text, .link, .color, .image].contains(clip.kind), !clip.isLocked {
             menu.addItem(ClosureMenuItem(String(localized: "编辑")) { [weak self] in self?.edit(clip) }.shortcut("e", .command))
         }
         menu.addItem(ClosureMenuItem(String(localized: "重命名")) { [weak self] in self?.beginRenaming(clip) }.shortcut("r", .command))
@@ -1645,7 +1806,7 @@ final class PanelController: NSObject {
         menu.addItem(ClosureMenuItem(String(localized: "预览")) { [weak self] in self?.showPreview() }.shortcut(" "))
         // “分享”是列出各个服务的二级菜单，服务按内容类型不同（原版如此，L111）。系统的 standardShareMenuItem
         // 在 macOS 27 上点了会另弹分享选择器，不是二级菜单。选了某个服务后面板会因为失去焦点自己收起。
-        let items = clips.flatMap { shareItems(for: $0) }
+        let items = hasLocked ? [] : clips.flatMap { shareItems(for: $0) }
         let services = Self.sharingServices(for: items)
         if !services.isEmpty {
             let share = NSMenuItem(title: String(localized: "分享"), action: nil, keyEquivalent: "")
@@ -1661,10 +1822,132 @@ final class PanelController: NSObject {
         return menu
     }
 
+    // MARK: 定位原列表
+
+    /// 正在看搜索、筛选或建议的结果：这时眼前不是任何一个列表，条目所在的位置都可以去。
+    private var isShowingResults: Bool { !searchField.stringValue.isEmpty || !filter.isEmpty || isShowingSuggestions }
+    /// 定位后目标前后各显示多少条。
+    static let revealContext = 24
+
+    /// 条目可以去的位置（原版规则，帮助页“Jump to where an item lives”）：只列条目实际所在、又不是眼前这个列表的位置。
+    /// 搜索或筛选结果不算任何列表，所以列出全部所在位置；不在搜索时，Pinboard 里同时在历史里的条目可去历史，
+    /// 历史里已固定的条目可去它的 Pinboard。顺序就是 ⌘G 的优先顺序：在 Pinboard 里搜索且条目属于它，先回这个 Pinboard，否则先回历史。
+    /// 锁定 Pinboard 里的条目不出现在历史里，不提供“在剪贴板中显示”。摘要可能已过时，实际去哪个由存储层按实时状态判断。
+    private func revealTargets(for clip: ClipSummary) -> [ClipQuery.Scope] {
+        var targets: [ClipQuery.Scope] = []
+        if clip.timestamp != nil, !clip.isLocked, isShowingResults || scope != .history { targets.append(.history) }
+        if let listID = clip.listID, isShowingResults || scope != .pinboard(listID) {
+            if isShowingResults, scope == .pinboard(listID) { targets.insert(.pinboard(listID), at: 0) } else { targets.append(.pinboard(listID)) }
+        }
+        return targets
+    }
+
+    /// 右键菜单最上面一组：“在剪贴板中显示”“在“板名”中显示”（原版如此），只对单条记录。⌘G 会去的那一项标出快捷键。
+    private func revealMenuItems(for clip: ClipSummary) -> [NSMenuItem] {
+        guard selectedIDs.count == 1, allSelectedIDs == nil else { return [] }
+        let targets = revealTargets(for: clip)
+        return targets.compactMap { target -> NSMenuItem? in
+            let item: ClosureMenuItem
+            switch target {
+            case .history:
+                item = ClosureMenuItem(String(localized: "在剪贴板中显示")) { [weak self] in self?.reveal(clip, in: [.history]) }
+            case .pinboard(let listID):
+                guard let board = pinboards.first(where: { $0.id == listID }) else { return nil }
+                item = ClosureMenuItem(String(localized: "在“\(board.name)”中显示")) { [weak self] in self?.reveal(clip, in: [.pinboard(listID)]) }
+            }
+            return target == targets.first ? item.shortcut("g", .command) : item
+        }
+    }
+
+    /// ⌘G：只选中一条、它在眼前这个列表之外还有位置时，定位过去。正在用输入法组字、在改名框里时不拦截。
+    private func revealSelection() -> Bool {
+        if let editor = panel.firstResponder as? NSTextView {
+            guard editor === searchField.currentEditor(), !editor.hasMarkedText() else { return false }
+        }
+        guard isVisible else { return false }
+        // 搜索后马上按 ⌘G：作用于新结果。查询没在进行时当场判断，没有可去的位置就不拦截这个按键。
+        guard queryTask != nil || selectedRevealTargets() != nil else { return false }
+        afterQuery { [weak self] in
+            guard let self, let (clip, targets) = self.selectedRevealTargets() else { return }
+            self.reveal(clip, in: targets)
+        }
+        return true
+    }
+
+    private func selectedRevealTargets() -> (ClipSummary, [ClipQuery.Scope])? {
+        guard selectedIDs.count == 1, allSelectedIDs == nil, let index = selectedIndex else { return nil }
+        let clip = visibleClips[index]
+        let targets = revealTargets(for: clip)
+        return targets.isEmpty ? nil : (clip, targets)
+    }
+
+    /// 定位原列表：在后台找到记录所在列表里它前后的一段，然后退出搜索和筛选、切到那个列表、选中并居中这张卡片（原版 ⌘G）。
+    /// 只改界面，不回放、不更新时间。查询期间又搜索、换了列表或面板收起，结果作废；记录已不在任何候选列表里时提示音。
+    private func reveal(_ clip: ClipSummary, in scopes: [ClipQuery.Scope]) {
+        // 还没回来的列表查询作废，免得它回来后盖掉定位结果；期间的按键排在定位之后（`afterQuery`）。
+        queryGeneration += 1
+        let generation = queryGeneration, token = presentation, store = store, context = Self.revealContext, unlocked = unlockedPinboardIDs
+        queryTask = Task { [weak self] in
+            let location = await Task.detached(priority: .userInitiated) {
+                (try? Log.measure("locate") {
+                    try store.locateClip(id: clip.id, uuid: clip.uuid, in: scopes, unlockedPinboardIDs: unlocked, contextCount: context)
+                }) ?? nil
+            }.value
+            guard let self, generation == self.queryGeneration else { return }
+            self.queryTask = nil
+            guard token == self.presentation, self.isVisible, !self.isHiding else { return }
+            guard let location else {
+                Log.panel.notice("定位原列表：条目已不在候选列表中")
+                NSSound.beep()
+                return
+            }
+            self.install(location)
+        }
+    }
+
+    private func install(_ location: ClipLocation) {
+        // 从建议里定位过去：离开建议。
+        leaveSuggestions()
+        // 退出搜索：清空搜索词和筛选、收起搜索框（原版如此）。
+        searchField.stringValue = ""
+        filter = FilterState()
+        filterPanel.close()
+        filterPanel.sync(filter)
+        searchBar.setTokens([])
+        toolbar.isSearching = false
+        scope = location.scope
+        toolbar.update(pinboards: pinboards, scope: scope)
+
+        windowStart = location.startOffset
+        hasMore = location.hasMoreAfter
+        visibleClips = location.clips
+        dataGeneration += 1
+        stopCardScroll().forEach { $0(false) }
+        collectionView.reloadData()
+        emptyLabel.isHidden = !visibleClips.isEmpty
+        searchBar.refreshClearButton()
+        updateLockedView()
+        preview.close()
+
+        selectedID = location.targetID
+        anchorID = selectedID
+        applySelection(scroll: false)
+        panel.makeFirstResponder(collectionView)
+        // 目标卡片放在视口正中，靠列表两端时贴边。
+        collectionView.layoutSubtreeIfNeeded()
+        if let index = selectedIndex,
+           let frame = collectionView.layoutAttributesForItem(at: IndexPath(item: index, section: 0))?.frame {
+            let width = scrollView.contentView.bounds.width
+            setCardScrollX(min(max(frame.midX - width / 2, 0), max(0, collectionView.frame.width - width)))
+        }
+        announceSelection()
+    }
+
     // MARK: 编辑与新建
 
     private func editSelection() {
         guard let index = selectedIndex else { return }
+        guard !visibleClips[index].isLocked else { NSSound.beep(); return }
         edit(visibleClips[index])
     }
 
@@ -1727,6 +2010,8 @@ final class PanelController: NSObject {
 
     /// 新文本项：创建到当前所在的列表。在 Pinboard 里新建的同时固定到它。
     func newTextItem() {
+        // 锁定、还没解锁的 Pinboard 里新建，内容会进一块看不见的板，不允许。
+        guard currentLockedBoard == nil else { NSSound.beep(); return }
         let screen = panel.screen
         let scope = scope
         hide { [weak self] in
@@ -2192,6 +2477,14 @@ final class PanelController: NSObject {
         // 和原版一样：重命名、删除…，分隔线下面一行色块（原版还有“共享 Pinboard”，同步不做所以没有）。
         menu.addItem(ClosureMenuItem(String(localized: "重命名")) { [weak self] in self?.toolbar.beginRenaming(board) })
         menu.addItem(ClosureMenuItem(String(localized: "删除…")) { [weak self] in self?.confirmDelete(board) })
+        if board.isLocked {
+            if unlockedPinboardIDs.contains(board.id) {
+                menu.addItem(ClosureMenuItem(String(localized: "立即锁定")) { [weak self] in self?.relockAll() }.shortcut("l", [.command, .shift]))
+            }
+            menu.addItem(ClosureMenuItem(String(localized: "取消锁定…")) { [weak self] in self?.removeLock(from: board) })
+        } else {
+            menu.addItem(ClosureMenuItem(String(localized: "锁定 Pinboard…")) { [weak self] in self?.lock(board) })
+        }
         menu.addItem(.separator())
         let swatches = NSMenuItem()
         swatches.view = ColorSwatchRow(colors: Self.pinboardColors, selected: board.colorHex) { [weak self, weak menu] hex in
@@ -2235,10 +2528,21 @@ final class PanelController: NSObject {
     }
 
     private func confirmDelete(_ board: Pinboard) {
+        // 锁定的 Pinboard 先验证再确认。
+        guard !board.isLocked else {
+            authenticate(String(localized: "删除“\(board.name)”")) { [weak self] in self?.confirmDeleteAfterCheck(board) }
+            return
+        }
+        confirmDeleteAfterCheck(board)
+    }
+
+    private func confirmDeleteAfterCheck(_ board: Pinboard) {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = String(localized: "删除“\(board.name)”？")
-        alert.informativeText = String(localized: "只存在于这个 Pinboard 的条目会一并删除，仍在历史中的条目会保留。此操作无法撤销。")
+        alert.informativeText = board.isLocked
+            ? String(localized: "只存在于这个 Pinboard 的条目会一并删除。它已锁定，其中仍在历史中的条目会保留，并重新出现在历史和搜索里。此操作无法撤销。")
+            : String(localized: "只存在于这个 Pinboard 的条目会一并删除，仍在历史中的条目会保留。此操作无法撤销。")
         alert.addButton(withTitle: String(localized: "删除"))
         alert.addButton(withTitle: String(localized: "取消"))
         // 撤销不了：回车是“取消”，删除标红、只能点。
@@ -2263,6 +2567,389 @@ final class PanelController: NSObject {
 
     private var suppressHideOnResign = false
 
+    // MARK: 智能剪贴板
+
+    /// 能不能用建议：偏好开着、所选方式不是“设备不支持”。
+    private var canSuggest: Bool {
+        preferences.suggestionsEnabled && suggestions.classifier.status() != .unavailable(.notSupported)
+    }
+
+    /// 换成设置里选的识别方式，决定水滴显示不显示。选了本机模型而设备不支持 Apple Intelligence 时不显示；
+    /// 选了订阅 CLI 时总是显示，没装或没登录在点击后说明。返回能不能用建议。
+    @discardableResult
+    private func refreshSuggestionButton() -> Bool {
+        suggestions.classifier = classifierFactory(preferences.suggestionProvider)
+        orb.onClick = { [weak self] in self?.toggleSuggestions() }
+        orb.menuProvider = { [weak self] in self?.suggestionMenu() }
+        guard canSuggest else {
+            orb.hide()
+            glow.hide(animated: false)
+            // 用不了建议时释放软胶球的帧图集和光效管线；再打开时第一次显示才重新加载。
+            IntelligenceOrbView.releaseResources()
+            IntelligenceGlowView.releaseResources()
+            return false
+        }
+        return true
+    }
+
+    /// 平时的样子：水滴弹出来，面板左侧一片暖光缓慢起伏。
+    private func showOrbIdle(delay: CFTimeInterval = 0) {
+        guard canSuggest else { return }
+        orb.popIn(delay: delay)
+        panel.contentView?.layoutSubtreeIfNeeded()
+        glow.orbCenter = glow.convert(NSPoint(x: orb.bounds.midX, y: orb.bounds.midY), from: orb)
+        glow.showIdle()
+    }
+
+    /// 点水滴：求一次建议。正在显示建议时（水滴藏着，只能由辅助功能或自检触发）回到原来的列表。
+    private func toggleSuggestions() {
+        if isShowingSuggestions {
+            leaveSuggestions()
+            reload(selectFirst: true)
+            return
+        }
+        // 第一次用：模型可用但还没有屏幕录制权限，先说明再申请；授权后要重新打开 XPaste。
+        if suggestions.classifier.status() == .ready, !suggestions.capturer.hasPermission {
+            if confirmScreenAccess() { suggestions.capturer.requestPermission() }
+            return
+        }
+        enterSuggestions(sweeping: !visibleClips.isEmpty)
+    }
+
+    /// 进入建议。`sweeping`：面板上有卡片时放白光波浪，卡片在波浪过去后淡掉；没有卡片时不放波浪，光圈从细到粗。
+    private func enterSuggestions(sweeping: Bool) {
+        let animate = animationsEnabled && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        // 点下时眼前卡片的快照：白光波浪在它上面折射、勾出边缘，波浪过去后淡掉（列表本身马上清空）。
+        let cover = sweeping && animate ? cardsSnapshot() : nil
+        // 退出搜索和筛选；列表先清空，等结果期间的快捷键不会作用到上一屏的卡片。
+        searchField.stringValue = ""
+        filter = FilterState()
+        filterPanel.close()
+        filterPanel.sync(filter)
+        searchBar.setTokens([])
+        toolbar.isSearching = false
+        isShowingSuggestions = true
+        toolbar.highlightsScope = false
+        refreshTips()
+        queryGeneration += 1
+        queryTask = nil
+        windowStart = 0
+        hasMore = false
+        preview.close()
+        installSuggestions([], message: nil)
+        panel.makeFirstResponder(collectionView)
+        if orb.isHidden || !animate { orb.hide() } else { orb.dissolve() }
+        glow.beginLoading(sweeping: sweeping && animate, cover: cover)
+        suggestions.preflight.ignoredBundleIDs = preferences.ignoredBundleIDs
+        suggestions.start(target: targetApp)
+    }
+
+    /// 离开建议：作废进行中的请求。收起面板（包括粘贴后）、点页签、搜索、关掉建议时调用；列表由调用方重新加载。
+    private func leaveSuggestions() {
+        guard isShowingSuggestions else { return }
+        isShowingSuggestions = false
+        toolbar.highlightsScope = true
+        refreshTips()
+        suggestions.cancel()
+        if isVisible, !isHiding {
+            showOrbIdle()
+        }
+    }
+
+    private func suggestionStateDidChange(_ state: SuggestionsCoordinator.State) {
+        guard isShowingSuggestions, isVisible, !isHiding else { return }
+        switch state {
+        case .ready(let ids):
+            // 按 ID 取最新的摘要（锁定条目在候选阶段已排除）；已被删的跳过。
+            let clips = ((try? store.summaries(ids: ids)) ?? []).filter { !$0.isLocked }
+            glow.showResults()
+            installSuggestions(clips, message: SuggestionProblem.nothingRelevant.message, staggered: true)
+        case .problem(let problem):
+            glow.showResults()
+            installSuggestions([], message: problem.message)
+        case .idle, .preflight, .loading:
+            break
+        }
+    }
+
+    /// 换上建议结果。`message` 为 nil 时不显示空列表提示（加载中，原版只有光圈）。
+    /// `staggered`：卡片照原版从左到右依次淡入，每张约 0.2 秒、间隔约 0.07 秒，不位移不缩放。
+    private func installSuggestions(_ clips: [ClipSummary], message: String?, staggered: Bool = false) {
+        visibleClips = clips
+        dataGeneration += 1
+        stopCardScroll().forEach { $0(false) }
+        collectionView.reloadData()
+        setCardScrollX(0)
+        lockedView.isHidden = true
+        emptyLabel.stringValue = message ?? ""
+        emptyLabel.isHidden = !clips.isEmpty || message == nil
+        selectedID = clips.first?.id
+        anchorID = selectedID
+        applySelection(scroll: false)
+        if !clips.isEmpty { announceSelection() }
+        guard staggered, animationsEnabled, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        collectionView.layoutSubtreeIfNeeded()
+        let now = CACurrentMediaTime()
+        for index in clips.indices {
+            guard let view = collectionView.item(at: IndexPath(item: index, section: 0))?.view else { continue }
+            view.wantsLayer = true
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0
+            fade.toValue = 1
+            fade.beginTime = now + Double(index) * Self.suggestionStagger
+            fade.duration = 0.2
+            fade.fillMode = .backwards
+            view.layer?.add(fade, forKey: "suggestionIn")
+        }
+    }
+
+    /// 建议卡片依次淡入的间隔（原版约 4 帧）。
+    static let suggestionStagger: CFTimeInterval = 0.07
+
+    /// 眼前卡片区的快照、它在光效视图里的位置，以及白光的起点：横向最靠近面板中间的那张卡片（光效视图坐标）。
+    private func cardsSnapshot() -> (image: CGImage, frame: CGRect, origin: CGRect)? {
+        guard !visibleClips.isEmpty, let rep = scrollView.bitmapImageRepForCachingDisplay(in: scrollView.bounds) else { return nil }
+        scrollView.cacheDisplay(in: scrollView.bounds, to: rep)
+        guard let image = rep.cgImage else { return nil }
+        let frame = glow.convert(scrollView.bounds, from: scrollView)
+        let cards = collectionView.visibleItems().compactMap { item -> CGRect? in
+            guard let view = item.view.superview == nil ? nil : item.view else { return nil }
+            return glow.convert(view.bounds, from: view).intersection(frame)
+        }.filter { !$0.isEmpty }
+        let middle = glow.bounds.midX
+        let origin = cards.min { abs($0.midX - middle) < abs($1.midX - middle) }
+            ?? CGRect(x: frame.midX - 1, y: frame.midY - 1, width: 2, height: 2)
+        return (image, frame, origin)
+    }
+
+    private func suggestionMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(ClosureMenuItem(String(localized: "关闭建议…")) { [weak self] in self?.turnOffSuggestions() })
+        return menu
+    }
+
+    private func turnOffSuggestions() {
+        let alert = NSAlert()
+        alert.messageText = String(localized: "关闭建议？")
+        alert.informativeText = String(localized: "工具栏上不再显示“建议”按钮。可以在“设置 › 智能”里重新打开。")
+        alert.addButton(withTitle: String(localized: "关闭建议"))
+        alert.addButton(withTitle: String(localized: "取消"))
+        WindowSharing.apply(to: alert.window, preferences: preferences)
+        suppressHideOnResign = true
+        let response = alert.runModal()
+        suppressHideOnResign = false
+        panel.makeKeyAndOrderFront(nil)
+        guard response == .alertFirstButtonReturn else { return }
+        preferences.suggestionsEnabled = false
+        let wasShowing = isShowingSuggestions
+        leaveSuggestions()
+        refreshSuggestionButton()
+        if wasShowing { reload(selectFirst: true) }
+    }
+
+    private func askForScreenAccess() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = String(localized: "允许 XPaste 看到要粘贴到的窗口")
+        let provider = preferences.suggestionProvider
+        alert.informativeText = provider.isCloud
+            ? String(localized: "建议需要屏幕录制权限：只在你点“建议”时截取要粘贴到的那个窗口，交给 \(provider.serviceName) 判断该给哪几条，截图不保存在这台 Mac 上。忽略的应用和密码输入框不会被截取。授权后需要重新打开 XPaste。")
+            : String(localized: "建议需要屏幕录制权限：只在你点“建议”时看一眼要粘贴到的那个窗口，在这台 Mac 上判断该给哪几条，截图不保存、不上传。忽略的应用和密码输入框不会被看。授权后需要重新打开 XPaste。")
+        alert.addButton(withTitle: String(localized: "允许屏幕访问…"))
+        alert.addButton(withTitle: String(localized: "取消"))
+        WindowSharing.apply(to: alert.window, preferences: preferences)
+        suppressHideOnResign = true
+        let response = alert.runModal()
+        suppressHideOnResign = false
+        panel.makeKeyAndOrderFront(nil)
+        return response == .alertFirstButtonReturn
+    }
+
+    // MARK: 锁定 Pinboard
+
+    /// 正在看的、已锁定且这次还没解锁的 Pinboard。
+    private var currentLockedBoard: Pinboard? {
+        guard case .pinboard(let id) = scope, let board = pinboards.first(where: { $0.id == id }), board.isLocked,
+              !unlockedPinboardIDs.contains(id) else { return nil }
+        return board
+    }
+
+    private func updateLockedView() {
+        guard let board = currentLockedBoard, isVisible, !isHiding else {
+            lockedView.isHidden = true
+            lockedViewBoardID = nil
+            stopEmbeddedAuth()
+            return
+        }
+        if lockedViewBoardID != board.id { lockedView.resetPasswordEntry() }
+        lockedViewBoardID = board.id
+        lockedView.show(boardName: board.name, color: NSColor(hex: board.colorHex) ?? .systemPink)
+        lockedView.isHidden = false
+        emptyLabel.isHidden = true
+        if embeddedBoardID != board.id, pendingAuth == nil { startEmbeddedAuth(for: board) }
+    }
+
+    /// 在锁定界面中间开始等指纹（原版如此）：按一下 Touch ID 就解锁，不弹验证框，面板也不失去焦点。
+    /// 指纹没对上就换一个新的继续等；用不了时只留“使用密码…”。
+    private func startEmbeddedAuth(for board: Pinboard) {
+        stopEmbeddedAuth()
+        embeddedBoardID = board.id
+        guard let auth = authenticator.makeEmbeddedAuthentication(reason: String(localized: "查看“\(board.name)”")) else {
+            lockedView.setFingerprint(nil)
+            return
+        }
+        embeddedAuth = auth
+        lockedView.setFingerprint(auth.view)
+        let token = presentation
+        auth.begin { [weak self, weak auth] result in
+            guard let self, let auth, self.embeddedAuth === auth else { return }
+            self.embeddedAuth = nil
+            switch result {
+            case .success:
+                guard token == self.presentation, self.isVisible, !self.isHiding, self.scope == .pinboard(board.id) else { return }
+                self.embeddedBoardID = nil
+                self.unlockedPinboardIDs.insert(board.id)
+                self.reload(selectFirst: true)
+                self.panel.makeFirstResponder(self.collectionView)
+            case .retry:
+                self.embeddedBoardID = nil
+                self.updateLockedView()
+            case .unavailable:
+                self.lockedView.setFingerprint(nil)
+            case .cancelled:
+                break
+            }
+        }
+    }
+
+    private func stopEmbeddedAuth() {
+        let auth = embeddedAuth
+        embeddedAuth = nil
+        embeddedBoardID = nil
+        auth?.cancel()
+        if auth != nil { lockedView.setFingerprint(nil) }
+    }
+
+    private func askBeforeLocking(_ board: Pinboard) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = String(localized: "锁定“\(board.name)”？")
+        alert.informativeText = String(localized: "锁定后，其中的条目不再出现在历史、搜索和 MCP 中，只能在这个 Pinboard 里用 Touch ID 或密码验证后查看。收起面板、锁屏或按 ⇧⌘L 会重新锁定。锁定的条目只能在面板里复制或粘贴，不能拖到其他应用、分享、编辑或加入 Stack。这是 XPaste 内的访问控制，不会加密磁盘上的数据。")
+        alert.addButton(withTitle: String(localized: "锁定"))
+        alert.addButton(withTitle: String(localized: "取消"))
+        WindowSharing.apply(to: alert.window, preferences: preferences)
+        suppressHideOnResign = true
+        let response = alert.runModal()
+        suppressHideOnResign = false
+        panel.makeKeyAndOrderFront(nil)
+        return response == .alertFirstButtonReturn
+    }
+
+    private func lock(_ board: Pinboard) {
+        guard pendingAuth == nil, confirmLock(board) else { return }
+        authenticate(String(localized: "锁定“\(board.name)”")) { [weak self] in
+            guard let self else { return }
+            do {
+                try self.store.setPinboardLocked(true, id: board.id)
+            } catch {
+                Log.storage.error("锁定 Pinboard 失败: \(String(describing: error))")
+                return
+            }
+            self.unlockedPinboardIDs.remove(board.id)
+            // 撤销记录、预览和 Stack 里可能有这块板的条目。
+            self.undoStack.removeAll()
+            self.closePreview()
+            self.onPinboardLocked?()
+            self.reloadPinboards()
+            self.reload(selectFirst: true)
+        }
+    }
+
+    private func removeLock(from board: Pinboard) {
+        guard pendingAuth == nil else { return }
+        authenticate(String(localized: "取消锁定“\(board.name)”")) { [weak self] in
+            guard let self else { return }
+            do {
+                try self.store.setPinboardLocked(false, id: board.id)
+            } catch {
+                Log.storage.error("取消锁定 Pinboard 失败: \(String(describing: error))")
+                return
+            }
+            self.unlockedPinboardIDs.remove(board.id)
+            self.reloadPinboards()
+            self.reload(selectFirst: true)
+        }
+    }
+
+    /// 锁定界面里输入登录密码后回车：校验通过只开放这一块板，直到离开面板。不弹任何系统框，面板不失去焦点；
+    /// 等指纹的验证照常进行，哪个先通过都行。校验期间换了板、上了锁、面板收起或重开，结果作废。
+    private func unlockWithPassword(_ password: String) {
+        guard pendingAuth == nil, let board = currentLockedBoard else { lockedView.isVerifying = false; return }
+        authRequest += 1
+        let request = authRequest, token = presentation
+        pendingAuth = request
+        Task { [weak self] in
+            guard let self else { return }
+            let passed = await self.authenticator.verifyPassword(password)
+            if self.pendingAuth == request { self.pendingAuth = nil }
+            guard request == self.authRequest, token == self.presentation, self.isVisible, !self.isHiding,
+                  self.scope == .pinboard(board.id), self.currentLockedBoard?.id == board.id else { return }
+            guard passed else { self.lockedView.passwordRejected(); return }
+            self.unlockedPinboardIDs.insert(board.id)
+            self.reload(selectFirst: true)
+            self.panel.makeFirstResponder(self.collectionView)
+        }
+    }
+
+    /// 发起一次系统验证，通过后调用 `then`。验证框会抢走键盘焦点，期间面板不因失焦收起。
+    /// 回来时已有更新的验证、上过锁（`relockAll`）、面板收起或重开过，结果作废。
+    private func authenticate(_ reason: String, then: @escaping () -> Void) {
+        // 同一时间只有一个验证：等指纹的先停掉，验证框关掉后再按需重新开始。
+        stopEmbeddedAuth()
+        authRequest += 1
+        let request = authRequest, token = presentation
+        pendingAuth = request
+        dialogAuth = request
+        suppressHideOnResign = true
+        Task { [weak self] in
+            guard let self else { return }
+            let passed = await self.authenticator.authenticate(reason: reason)
+            if self.pendingAuth == request {
+                self.pendingAuth = nil
+                if self.isVisible { self.panel.makeKeyAndOrderFront(nil) }
+                // 验证框关掉后，系统把焦点还给原来的应用、面板失焦的通知会晚一点才到（用户真机：验证通过后面板被收起、又上了锁）。
+                // 等一会儿再恢复“失焦就收起”，期间面板没拿回焦点就再拿一次。
+                // 只看之后有没有新的验证框：期间在锁定界面输密码校验不碰这个开关，不能因此跳过恢复。
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.authFocusGrace) { [weak self] in
+                    guard let self, self.dialogAuth == request else { return }
+                    self.suppressHideOnResign = false
+                    if self.isVisible, !self.isHiding, !self.panel.isKeyWindow { self.panel.makeKeyAndOrderFront(nil) }
+                }
+            }
+            guard passed, request == self.authRequest, token == self.presentation, self.isVisible, !self.isHiding else {
+                if self.pendingAuth == nil { self.updateLockedView() }
+                return
+            }
+            then()
+        }
+    }
+
+    /// 验证框关掉后，多久之后才恢复“失焦就收起”。
+    static let authFocusGrace: TimeInterval = 1.0
+
+    /// 清掉所有临时解锁，进行中的验证作废。面板开着且正在看锁定的 Pinboard 时换回锁定界面。
+    private func relockAll() {
+        authRequest += 1
+        guard !unlockedPinboardIDs.isEmpty else { return }
+        unlockedPinboardIDs.removeAll()
+        // 撤销记录里存着被删条目的完整内容，可能有锁定的条目。
+        undoStack.removeAll()
+        closePreview()
+        if isVisible, currentLockedBoard != nil { reload(selectFirst: true) }
+    }
+
+    @objc private func systemWillLock(_ notification: Notification) {
+        relockAll()
+    }
+
     // MARK: 列表与 Pinboard
 
     private func reloadPinboards() {
@@ -2273,7 +2960,8 @@ final class PanelController: NSObject {
     }
 
     private func select(scope newScope: ClipQuery.Scope) {
-        guard newScope != scope else { return }
+        // 显示建议时点当前页签也回到这个列表。
+        guard newScope != scope || isShowingSuggestions else { return }
         scope = newScope
         toolbar.update(pinboards: pinboards, scope: scope)
         reload(selectFirst: true)
@@ -2513,6 +3201,7 @@ final class PanelController: NSObject {
         applySelection(scroll: true, animated: true)
         announceSelection()
         loadMoreIfNeeded(near: next)
+        loadPreviousIfNeeded(near: next)
         updatePreview()
     }
 
@@ -2521,7 +3210,8 @@ final class PanelController: NSObject {
         guard !visibleClips.isEmpty else { return }
         let lead = selectedID ?? visibleClips[0].id
         selectedID = lead
-        guard hasMore else {
+        // 从列表中间开始显示时，前面还有没加载的。
+        guard hasMore || windowStart > 0 else {
             let all = visibleClips.map(\.id)
             allSelectedIDs = all
             selectedIDs = Set(all).union([lead])
@@ -2562,6 +3252,7 @@ final class PanelController: NSObject {
     func addSelectionToStack() -> Bool {
         let clips = selectedClips
         guard !clips.isEmpty else { return false }
+        guard !clips.contains(where: \.isLocked) else { NSSound.beep(); return true }
         addToStack(clips)
         return true
     }
@@ -2575,10 +3266,41 @@ final class PanelController: NSObject {
     }
 
     private func paste(_ clips: [ClipSummary], plainText: Bool, direct: Bool = true) {
-        guard !clips.isEmpty else { return }
+        guard !clips.isEmpty, !bloomingPaste else { return }
         let target = targetApp
+        // 从建议里粘贴：照原版先在这张卡片上从点击处泛起一层黄光，约 0.35 秒后再收起面板。
+        if isShowingSuggestions, clips.count == 1, animationsEnabled, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+           let index = visibleClips.firstIndex(where: { $0.id == clips[0].id }),
+           let card = collectionView.item(at: IndexPath(item: index, section: 0))?.view {
+            var point = card.convert(panel.mouseLocationOutsideOfEventStream, from: nil)
+            if !card.bounds.contains(point) { point = CGPoint(x: card.bounds.midX, y: card.bounds.midY) }
+            IntelligenceGlowView.bloom(on: card, from: point)
+            bloomingPaste = true
+            let token = presentation
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.bloomHold) { [weak self, weak card] in
+                guard let self else { return }
+                self.bloomingPaste = false
+                guard token == self.presentation, self.isVisible, !self.isHiding else {
+                    if let card { IntelligenceGlowView.removeBloom(from: card) }
+                    return
+                }
+                self.hideThenPaste(clips, plainText: plainText, direct: direct, target: target) {
+                    if let card { IntelligenceGlowView.removeBloom(from: card) }
+                }
+            }
+            return
+        }
+        hideThenPaste(clips, plainText: plainText, direct: direct, target: target)
+    }
+
+    /// 粘贴泛光停留多久再收起面板（原版点击后约 0.4 秒开始收起）。
+    static let bloomHold: TimeInterval = 0.35
+
+    private func hideThenPaste(_ clips: [ClipSummary], plainText: Bool, direct: Bool, target: NSRunningApplication?,
+                               after cleanup: (() -> Void)? = nil) {
         // 面板移出屏幕后键盘焦点才回到目标应用，所以等收起动画结束再回放。
         hide { [weak self] in
+            cleanup?()
             guard let self else { return }
             self.onPaste?(clips, plainText || self.preferences.alwaysPastePlainText, direct && self.preferences.pasteToApplication, target)
         }
@@ -2628,6 +3350,7 @@ final class PanelController: NSObject {
         }
         switch Int(event.keyCode) {
         case 45 where flags == [.command, .shift]: toolbar.beginCreatingPinboard(); return true // ⇧⌘N
+        case 37 where flags == [.command, .shift]: relockAll(); return true // ⇧⌘L 立即锁定
         case 8 where flags == .command: // ⌘C 复制到剪贴板，不粘贴
             pasteSelection(plainText: false, direct: false)
             return true
@@ -2645,8 +3368,15 @@ final class PanelController: NSObject {
             guard flags.isEmpty || flags == plainModifier else { return false }
             pasteSelection(plainText: flags.contains(plainModifier)); return true // Return / Enter
         case 49 where flags.isEmpty: togglePreview(); return true // Space
-        case 53: // Esc 先关预览，再关面板
-            if preview.isShown { closePreview() } else { hide() }
+        case 53: // Esc 逐级回退：先关预览，再退出建议回到列表，最后关面板
+            if preview.isShown {
+                closePreview()
+            } else if isShowingSuggestions {
+                leaveSuggestions()
+                reload(selectFirst: true)
+            } else {
+                hide()
+            }
             return true
         case 51, 117: // Delete / Forward Delete
             closePreview()
@@ -2691,7 +3421,7 @@ final class PanelController: NSObject {
                 action(String(localized: "复制")) { $0.paste([$1], plainText: false, direct: false) },
                 action(String(localized: "预览")) { $0.selectOnly($1.id); $0.showPreview() },
             ]
-            if [.text, .link, .color, .image].contains(clip.kind) { actions.append(action(String(localized: "编辑")) { $0.edit($1) }) }
+            if [.text, .link, .color, .image].contains(clip.kind), !clip.isLocked { actions.append(action(String(localized: "编辑")) { $0.edit($1) }) }
             actions.append(action(String(localized: "删除")) { $0.selectOnly($1.id); $0.closePreview(); $0.deleteSelection() })
             return actions
         }
@@ -2759,6 +3489,7 @@ extension PanelController: NSCollectionViewDataSource, NSCollectionViewDelegate 
         DispatchQueue.main.async { [weak self] in
             guard let self, self.dataGeneration == generation else { return }
             self.loadMoreIfNeeded(near: indexPath.item)
+            self.loadPreviousIfNeeded(near: indexPath.item)
         }
     }
 
@@ -2989,6 +3720,14 @@ extension PanelController {
 
     /// 每个拖动项的内容。多选里有文本时，和粘贴一样只交出合并后的文本：放在第一个拖动项上，其余只带条目 ID（L35）。
     private func dragWriters(for clips: [ClipSummary]) -> [NSPasteboardItem] {
+        // 锁定 Pinboard 里的条目只带条目 ID：能在面板里拖动排序、拖到别的 Pinboard，拖到别的应用里没有内容。
+        if clips.contains(where: \.isLocked) {
+            return clips.map { clip in
+                let writer = NSPasteboardItem()
+                writer.setString(String(clip.id), forType: ClipDrag.idsType)
+                return writer
+            }
+        }
         let composesText = clips.count > 1 && clips.contains { [.text, .link, .color].contains($0.kind) }
         return clips.enumerated().map { offset, clip in
             guard composesText else {
@@ -3431,6 +4170,46 @@ extension PanelController {
         return true
     }
     var debugVisiblePreviews: [String] { visibleClips.map(\.previewText) }
+    var debugVisibleIDs: [ClipSummary.ID] { visibleClips.map(\.id) }
+    var debugIsShowingSuggestions: Bool { isShowingSuggestions }
+    var debugOrb: IntelligenceOrbView { orb }
+    var debugGlow: IntelligenceGlowView { glow }
+    var debugBloomingPaste: Bool { bloomingPaste }
+    var debugShowsTips: Bool { !tips.isHidden }
+    var debugStatusFrames: (orb: NSRect, height: NSRect) {
+        statusStack.layoutSubtreeIfNeeded()
+        return (orb.frame, heightLabel.frame)
+    }
+    var debugEmptyMessage: String? { emptyLabel.isHidden ? nil : emptyLabel.stringValue }
+    func debugToggleSuggestions() { toggleSuggestions() }
+    /// 自检里把粘贴目标固定成指定的应用（真实目标取决于唤起面板前的前台应用）。
+    func debugSetTarget(_ app: NSRunningApplication?) { targetApp = app }
+    var debugLockedViewVisible: Bool { !lockedView.isHidden }
+    var debugUnlockedPinboards: Set<Pinboard.ID> { unlockedPinboardIDs }
+    var debugAuthPending: Bool { pendingAuth != nil }
+    /// 走锁定界面的“使用密码…”，输入 `password` 后回车。
+    func debugSubmitPassword(_ password: String) {
+        lockedView.debugTapPassword()
+        lockedView.debugSubmit(password)
+    }
+    var debugEnteringPassword: Bool { lockedView.isEnteringPassword }
+    var debugPasswordCleared: Bool { lockedView.debugPasswordIsEmpty }
+    var debugShowsFingerprint: Bool { lockedView.showsFingerprint }
+    var debugFingerprintBreathing: Bool { lockedView.isBreathing }
+    var debugSuppressesHideOnResign: Bool { suppressHideOnResign }
+    /// Pinboard 页签右键菜单的各项标题；`perform` 给出时点那一项（走菜单项本身的处理）。
+    @discardableResult
+    func debugBoardMenu(_ id: Pinboard.ID, perform title: String? = nil) -> [String] {
+        guard let board = pinboards.first(where: { $0.id == id }) else { return [] }
+        let menu = menu(for: board)
+        if let title, let index = menu.items.firstIndex(where: { $0.title == title }) { menu.performActionForItem(at: index) }
+        return menu.items.map(\.title)
+    }
+    var debugWindowStart: Int { windowStart }
+    /// 第 index 张卡片右键菜单的各项标题（会像真的右键一样改选这一张）。
+    func debugContextMenuTitles(index: Int) -> [String] {
+        contextMenu(forItemAt: IndexPath(item: index, section: 0))?.items.map(\.title) ?? []
+    }
     /// 集合视图里的卡片数和数据条数一致，屏幕上每张卡片的朗读文字都对应同位置的数据（局部更新后核对用）。
     var debugCardsMatchData: Bool {
         guard collectionView.numberOfItems(inSection: 0) == visibleClips.count else { return false }

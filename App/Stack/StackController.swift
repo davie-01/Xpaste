@@ -147,6 +147,21 @@ final class StackController: NSObject {
         refresh()
     }
 
+    /// 锁定了某个 Pinboard 之后调用：队列里属于锁定 Pinboard 的行去掉（技术设计“锁定收藏板”）。
+    /// 撤销记录里的行也可能是，撤销时的位置不好再对，有就整个清空。Stack 保持打开，继续收集之后的复制。
+    func removeLockedItems() {
+        let held = Set(queue.items.map(\.clip.id)).union(undoStack.flatMap { $0.map(\.entry.clip.id) })
+        guard !held.isEmpty else { return }
+        let locked = Set(((try? store.summaries(ids: Array(held))) ?? []).filter(\.isLocked).map(\.id))
+        guard !locked.isEmpty else { return }
+        for index in queue.items.indices.reversed() where locked.contains(queue.items[index].clip.id) {
+            fileAccess[queue.items[index].uid] = nil
+            _ = queue.remove(at: index)
+        }
+        if undoStack.contains(where: { $0.contains { locked.contains($0.entry.clip.id) } }) { undoStack.removeAll() }
+        refresh()
+    }
+
     func add(ids: [Int64]) {
         add((try? store.summaries(ids: ids)) ?? [])
     }

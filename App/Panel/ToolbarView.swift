@@ -22,6 +22,7 @@ final class TabChip: NSView {
     private let icon = NSImageView()
     private let dot = NSView()
     private let label = NSTextField(labelWithString: "")
+    private let lockIcon = NSImageView()
     private let stack = NSStackView()
 
     var isSelected = false { didSet { needsDisplay = true; updateColors(); setAccessibilityValue(isSelected) } }
@@ -30,8 +31,9 @@ final class TabChip: NSView {
     private var isDropTarget = false { didSet { updateColors() } }
     /// 搜索展开时页签收成只剩图标或色点。
     var isCollapsed = false { didSet { label.isHidden = isCollapsed } }
+    var showsLock: Bool { lockIcon.image != nil }
 
-    init(title: String, symbol: String? = nil, dotColor: NSColor? = nil) {
+    init(title: String, symbol: String? = nil, dotColor: NSColor? = nil, locked: Bool = false) {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerCurve = .continuous
@@ -59,6 +61,12 @@ final class TabChip: NSView {
         label.font = .systemFont(ofSize: 13, weight: .medium)
         label.lineBreakMode = .byTruncatingTail
         stack.addArrangedSubview(label)
+        // 锁定的 Pinboard 名称后面带一把小锁。
+        if locked {
+            lockIcon.image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: nil)
+            lockIcon.symbolConfiguration = .init(pointSize: 10, weight: .semibold)
+            stack.addArrangedSubview(lockIcon)
+        }
 
         addSubview(stack)
         NSLayoutConstraint.activate([
@@ -72,7 +80,7 @@ final class TabChip: NSView {
         // 自定义视图默认不是辅助功能元素，要显式声明，VoiceOver 才能读到并操作页签。
         setAccessibilityElement(true)
         setAccessibilityRole(.radioButton)
-        setAccessibilityLabel(title)
+        setAccessibilityLabel(locked ? String(localized: "\(title)，已锁定") : title)
         updateColors()
     }
 
@@ -100,6 +108,7 @@ final class TabChip: NSView {
         }
         label.textColor = .labelColor
         icon.contentTintColor = .labelColor
+        lockIcon.contentTintColor = .secondaryLabelColor
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -235,6 +244,9 @@ final class ToolbarView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    /// 显示建议时没有页签处于选中状态（原版如此）；点任何一个页签回到那个列表。
+    var highlightsScope = true { didSet { if highlightsScope != oldValue { refreshTabs() } } }
+
     func update(pinboards: [Pinboard], scope: ClipQuery.Scope) {
         let changed = pinboards != self.pinboards
         self.pinboards = pinboards
@@ -246,7 +258,7 @@ final class ToolbarView: NSView {
     private func refreshTabs() {
         guard nameField == nil, !tabScopes.isEmpty else { return rebuildTabs() }
         for (chip, tabScope) in tabScopes {
-            chip.isSelected = tabScope == scope
+            chip.isSelected = highlightsScope && tabScope == scope
             chip.isCollapsed = isSearching
         }
         revealSelectedTab()
@@ -269,7 +281,7 @@ final class ToolbarView: NSView {
         tabScopes = []
 
         let history = TabChip(title: String(localized: "剪贴板"), symbol: "clock.arrow.circlepath")
-        history.isSelected = scope == .history
+        history.isSelected = highlightsScope && scope == .history
         history.isCollapsed = isSearching
         history.onClick = { [weak self] in self?.onSelectScope?(.history) }
         tabs.insertArrangedSubview(history, at: 0)
@@ -284,8 +296,8 @@ final class ToolbarView: NSView {
                 index += 1
                 continue
             }
-            let chip = TabChip(title: board.name, dotColor: NSColor(hex: board.colorHex) ?? .systemYellow)
-            chip.isSelected = scope == .pinboard(board.id)
+            let chip = TabChip(title: board.name, dotColor: NSColor(hex: board.colorHex) ?? .systemYellow, locked: board.isLocked)
+            chip.isSelected = highlightsScope && scope == .pinboard(board.id)
             chip.isCollapsed = isSearching
             chip.onClick = { [weak self] in self?.onSelectScope?(.pinboard(board.id)) }
             chip.menuProvider = { [weak self] in self?.pinboardMenu?(board) }
@@ -364,6 +376,8 @@ final class ToolbarView: NSView {
     }
     var debugMoreButtonFrame: NSRect { moreButton.frame }
     var debugIsEditingName: Bool { nameField != nil }
+    var debugAnyTabSelected: Bool { tabScopes.contains { $0.chip.isSelected } }
+    func debugShowsLock(_ scope: ClipQuery.Scope) -> Bool { tabScopes.first { $0.scope == scope }?.chip.showsLock ?? false }
     /// 名称框里填上 `text` 后确认，或取消（走回车、Esc 的同一条路径）。
     func debugFinishNameField(_ text: String, commit: Bool) {
         nameField?.stringValue = text

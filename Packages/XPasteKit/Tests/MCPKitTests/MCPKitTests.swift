@@ -599,3 +599,48 @@ private struct Harness {
         if let port { #expect(await connect(port) == nil) }
     }
 }
+
+/// 锁定的 Pinboard 和其中的条目对 MCP 一律不可见，已知 id 也读不到、改不了。
+@Suite struct MCPLockedPinboardTests {
+    @Test func lockedPinboardsAndItemsAreInvisible() async throws {
+        let h = try Harness()
+        let c = try await h.connect()
+        let secret = try #require(await h.call(c, "create_item", ["content": "locked secret"]).result["id"]?.string)
+        let open = try #require(await h.call(c, "create_item", ["content": "open note"]).result["id"]?.string)
+        let board = try h.store.createPinboard(name: "Vault", colorHex: "#FF534C",
+                                               pinning: [try #require(try h.store.summary(uuid: secret)).id])
+        try h.store.setPinboardLocked(true, id: board.id)
+        let other = try h.store.createPinboard(name: "Other", colorHex: "#009BFF")
+        let boardID = JSONValue.string(board.id)
+
+        let listed = await h.call(c, "list_pinboards")
+        #expect(!listed.isError && listed.result["pinboards"]?.encoded() == JSONValue.array([["id": .string(other.id), "name": "Other", "itemCount": 0]]).encoded())
+        let found = await h.call(c, "search", ["query": "secret"])
+        #expect(!found.isError && found.result["items"] == .array([]))
+        #expect(await h.call(c, "search", ["pinboard_id": boardID]).isError)
+
+        for (tool, arguments) in [
+            ("read_item", ["id": JSONValue.string(secret)]),
+            ("update_item", ["id": .string(secret), "title": "x"]),
+            ("delete_item", ["id": .string(secret), "confirm": true]),
+            ("add_items_to_stack", ["item_ids": [.string(secret)]]),
+            ("add_item_to_pinboard", ["item_id": .string(secret), "pinboard_id": .string(other.id)]),
+            ("remove_item_from_pinboard", ["item_id": .string(secret), "pinboard_id": boardID]),
+            ("add_item_to_pinboard", ["item_id": .string(open), "pinboard_id": boardID]),
+            ("create_item", ["content": "new", "list_id": boardID]),
+            ("rename_pinboard", ["id": boardID, "name": "Renamed"]),
+            ("delete_pinboard", ["id": boardID, "confirm": true]),
+        ] as [(String, JSONValue)] {
+            let result = await h.call(c, tool, arguments)
+            #expect(result.isError, "\(tool) 应该失败")
+            #expect(!result.text.contains("locked secret"), "\(tool) 不应带出内容")
+        }
+        // 同样的内容再建一次：不交出锁定条目的 id，条目原样留在锁定板里。
+        let again = await h.call(c, "create_item", ["content": "locked secret"])
+        #expect(again.isError && again.result["id"] == nil)
+        let stored = try #require(try h.store.summary(uuid: secret))
+        #expect(stored.listID == board.id && stored.title == nil && stored.isLocked)
+        #expect(try h.store.pinboards().first { $0.id == board.id }?.name == "Vault")
+        #expect(h.stack.recorded.isEmpty)
+    }
+}

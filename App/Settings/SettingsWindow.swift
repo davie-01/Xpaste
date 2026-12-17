@@ -57,6 +57,8 @@ final class TrustStatus {
     private(set) var isTrusted = DirectPastePermission.isTrusted
     /// 完全磁盘访问（设置的“权限”页）。
     private(set) var hasFullDiskAccess = FullDiskAccess.isGranted
+    /// 屏幕录制（设置的“智能”页，建议要用）。只查不申请。
+    private(set) var hasScreenRecording = CGPreflightScreenCaptureAccess()
     @ObservationIgnored private var timer: Timer?
 
     func startWatching() {
@@ -78,6 +80,8 @@ final class TrustStatus {
         if value != isTrusted { isTrusted = value }
         let disk = FullDiskAccess.isGranted
         if disk != hasFullDiskAccess { hasFullDiskAccess = disk }
+        let screen = CGPreflightScreenCaptureAccess()
+        if screen != hasScreenRecording { hasScreenRecording = screen }
     }
 }
 
@@ -112,7 +116,7 @@ final class SettingsNavigation {
 }
 
 enum SettingsPage: Int, CaseIterable, Identifiable {
-    case general, privacy, permissions, keyboard, mcp, about
+    case general, privacy, permissions, intelligence, keyboard, mcp, about
     var id: Self { self }
     var title: String {
         switch self {
@@ -121,6 +125,7 @@ enum SettingsPage: Int, CaseIterable, Identifiable {
         case .keyboard: String(localized: "键盘快捷键")
         case .mcp: String(localized: "MCP 与 AI 工具")
         case .permissions: String(localized: "权限")
+        case .intelligence: String(localized: "智能")
         case .about: String(localized: "关于")
         }
     }
@@ -129,6 +134,7 @@ enum SettingsPage: Int, CaseIterable, Identifiable {
         case .general: "gearshape"
         case .privacy: "hand.raised"
         case .permissions: "lock.shield"
+        case .intelligence: "sparkles"
         case .keyboard: "keyboard"
         case .mcp: "point.3.connected.trianglepath.dotted"
         case .about: "info.circle"
@@ -216,6 +222,10 @@ private struct SettingsView: View {
                 } else if page == .permissions {
                     ScrollView {
                         PermissionsSettingsView().padding(.bottom, 2)
+                    }.scrollBounceBehavior(.basedOnSize)
+                } else if page == .intelligence {
+                    ScrollView {
+                        IntelligenceSettingsView(preferences: preferences).padding(.bottom, 2)
                     }.scrollBounceBehavior(.basedOnSize)
                 } else if page == .about {
                     AboutSettingsView()
