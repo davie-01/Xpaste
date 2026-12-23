@@ -2010,6 +2010,22 @@ enum SelfTest {
             var acknowledged = 0
             let stack = StackController(store: store, pasteboard: stackBoard, interceptsPaste: false) { _ in acknowledged += 1 }
             stack.open()
+            // 指针在哪块屏（含贴着最上沿），Stack 和面板收着时的新文本项就在哪块屏打开；真实接着几块屏就试几块。
+            let savedStackPosition = AppPreferences.shared.stackWindowTopLeft
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in panel.hide { done.resume() } }
+            var misplaced: [String] = []
+            for screen in NSScreen.screens + NSScreen.screens.prefix(1) {
+                WindowPlacement.debugPointer = NSPoint(x: screen.frame.midX, y: screen.frame.maxY)
+                stack.close()
+                stack.open()
+                panel.newTextItem()
+                for (name, frame) in [("Stack", stack.debugWindowFrame), ("新文本项", panel.debugEditor.debugWindowFrame)]
+                where frame.map({ screen.frame.contains($0) }) != true { misplaced.append("\(name) \(String(describing: frame)) 不在 \(screen.frame)") }
+                await panel.debugEditor.debugFinish(save: false)
+            }
+            WindowPlacement.debugPointer = nil
+            AppPreferences.shared.stackWindowTopLeft = savedStackPosition
+            check("Stack 和新文本项在鼠标所在的屏幕打开", misplaced.isEmpty, "\(NSScreen.screens.count) 块屏 \(misplaced)")
             let emptyHeight = stack.debugWindowHeight ?? 0
             check("Stack 空窗口放得下标题栏和一行说明", emptyHeight >= StackController.headerHeight + StackListView.minRowHeight, "\(emptyHeight)")
             // 方向记在偏好里，测完恢复成原来的。
@@ -2231,6 +2247,20 @@ enum SelfTest {
             check("屏幕变化后窗口挪回可用区域", !WindowPlacement.isUsable(offscreen, in: visibleArea) && visibleArea.contains(movedBack)
                   && movedBack.size == offscreen.size && tooBig == visibleArea
                   && WindowPlacement.isUsable(NSRect(x: 100, y: 100, width: 640, height: 592), in: visibleArea), "\(movedBack)")
+
+            // 多显示器：Stack 在鼠标所在屏打开。同一块屏原样恢复，换了屏按相对位置换算并留在可用区域，原来的屏不在了用默认位置。
+            let mainScreen = (frame: NSRect(x: 0, y: 0, width: 1800, height: 1169), visible: NSRect(x: 0, y: 0, width: 1800, height: 1130))
+            let sideScreen = (frame: NSRect(x: -1920, y: 0, width: 1920, height: 1200), visible: NSRect(x: -1920, y: 0, width: 1920, height: 1170))
+            let smallScreen = (frame: NSRect(x: 1800, y: 0, width: 800, height: 600), visible: NSRect(x: 1800, y: 0, width: 800, height: 570))
+            let allScreens = [mainScreen, sideScreen, smallScreen]
+            let savedStack = NSRect(x: 1400, y: 900, width: 264, height: 40)
+            let onSame = WindowPlacement.moved(savedStack, to: mainScreen, screens: allScreens)
+            let onSide = WindowPlacement.moved(savedStack, to: sideScreen, screens: allScreens)
+            let onSmall = WindowPlacement.moved(savedStack, to: smallScreen, screens: allScreens)
+            let unplugged = WindowPlacement.moved(savedStack.offsetBy(dx: 5000, dy: 0), to: mainScreen, screens: allScreens)
+            check("记住的窗口位置换算到鼠标所在的屏幕", onSame == savedStack && onSide == NSRect(x: -520, y: 940, width: 264, height: 40)
+                  && onSmall.map { smallScreen.visible.contains($0) } == true && unplugged == nil,
+                  "\(String(describing: onSide)) \(String(describing: onSmall))")
 
             // 检查更新交给 Sparkle：自检里不启动更新，不联网；更新源和公钥写在 Info.plist，定时检查关着。
             let info = Bundle.main.infoDictionary ?? [:]

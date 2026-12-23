@@ -6,6 +6,31 @@ enum WindowPlacement {
     /// 窗口至少这么多留在某块屏幕的可用区域里，并且标题栏一带能抓到，才算还能操作。
     static let minimumVisibleFraction: CGFloat = 0.5
 
+    /// 鼠标所在的屏幕，也就是用户正在操作的那块。
+    static var pointerScreen: NSScreen {
+        var pointer = NSEvent.mouseLocation
+        #if DEBUG
+        if let debugPointer { pointer = debugPointer }
+        #endif
+        // 指针顶到屏幕最上沿（点菜单栏时常见）时 y 等于 `frame.maxY`，`contains` 会判成不在屏幕里，`NSMouseInRect` 算在内。
+        return NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens[0]
+    }
+
+    #if DEBUG
+    /// 自检用：代替真实的鼠标位置。
+    static var debugPointer: NSPoint?
+    #endif
+
+    /// 记住的窗口（`saved`）要在目标屏幕上打开时放哪：本来就在目标屏上，原样不动；在别的屏幕上，按离那块屏左上角的距离
+    /// 换算到目标屏，并整个放进可用区域；原来的屏幕已经不在了，返回 nil，由调用方用默认位置。
+    static func moved(_ saved: NSRect, to target: (frame: NSRect, visible: NSRect), screens: [(frame: NSRect, visible: NSRect)]) -> NSRect? {
+        guard let source = screens.max(by: { area(saved.intersection($0.frame)) < area(saved.intersection($1.frame)) }),
+              area(saved.intersection(source.frame)) > 0 else { return nil }
+        if source.frame == target.frame { return saved }
+        let shifted = saved.offsetBy(dx: target.visible.minX - source.visible.minX, dy: target.visible.maxY - source.visible.maxY)
+        return clamped(shifted, to: target.visible)
+    }
+
     /// 窗口落在哪块屏幕上不够用时，把它整个挪进与它重叠最多的屏幕（没有就主屏）的可用区域，放不下就缩小。
     static func keepOnScreen(_ window: NSWindow) {
         let screens = NSScreen.screens

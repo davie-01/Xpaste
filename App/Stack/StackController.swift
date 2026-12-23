@@ -103,7 +103,7 @@ final class StackController: NSObject {
         WindowSharing.apply(to: panel)
         self.panel = panel
         refresh()
-        panel.setFrameTopLeftPoint(savedTopLeft(for: panel))
+        panel.setFrameTopLeftPoint(savedTopLeft())
         panel.orderFrontRegardless()
         installTap()
         // 会话中途授权被撤销时拦截会失效，界面上要看得出来。
@@ -597,16 +597,18 @@ final class StackController: NSObject {
         return menu
     }
 
-    /// 窗口左上角的位置记在偏好里；记下的位置不在任何屏幕上时回到默认位置。
-    private func savedTopLeft(for panel: NSPanel) -> NSPoint {
-        let visible = (NSScreen.main ?? NSScreen.screens[0]).visibleFrame
-        let fallback = NSPoint(x: visible.minX + 40, y: visible.maxY - 40)
+    /// 在鼠标所在的屏幕上打开。左上角的位置记在偏好里：上次就在这块屏上时原样恢复，在别的屏上时换算到这块屏的相应位置；
+    /// 没记过、或记下的位置不在任何屏幕上时用默认位置。
+    private func savedTopLeft() -> NSPoint {
+        let screen = WindowPlacement.pointerScreen
+        let fallback = NSPoint(x: screen.visibleFrame.minX + 40, y: screen.visibleFrame.maxY - 40)
         guard let stored = preferences.stackWindowTopLeft else { return fallback }
         let parts = stored.split(separator: ",").compactMap { Double($0) }
         guard parts.count == 2 else { return fallback }
-        let point = NSPoint(x: parts[0], y: parts[1])
-        let probe = NSRect(x: point.x, y: point.y - Self.headerHeight, width: Self.width, height: Self.headerHeight)
-        return NSScreen.screens.contains { $0.frame.intersects(probe) } ? point : fallback
+        let header = NSRect(x: parts[0], y: parts[1] - Self.headerHeight, width: Self.width, height: Self.headerHeight)
+        guard let moved = WindowPlacement.moved(header, to: (screen.frame, screen.visibleFrame),
+                                                screens: NSScreen.screens.map { ($0.frame, $0.visibleFrame) }) else { return fallback }
+        return NSPoint(x: moved.minX, y: moved.maxY)
     }
 
     @objc private func closeClicked() { close() }
@@ -634,6 +636,7 @@ extension StackController {
     var debugTitles: [String] { queue.displayed.map { $0.clip.title ?? $0.clip.previewText } }
     var debugUIDs: [Int] { queue.displayed.map(\.uid) }
     var debugWindowHeight: CGFloat? { panel?.frame.height }
+    var debugWindowFrame: NSRect? { panel?.frame }
     var debugIsReversed: Bool { queue.isReversed }
     var debugUndoVisible: Bool { !undoButton.isHidden }
     var debugRowTexts: [String] { listView.rows.map(\.text.string) }

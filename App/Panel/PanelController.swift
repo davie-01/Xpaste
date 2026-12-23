@@ -675,7 +675,7 @@ final class PanelController: NSObject {
         let front = NSWorkspace.shared.frontmostApplication
         targetApp = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? lastExternalApp : front
         // 屏幕选择先用鼠标所在屏，原版规则待实测（Docs/归档/09 M0 待答问题）。
-        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main ?? NSScreen.screens[0]
+        let screen = WindowPlacement.pointerScreen
         // 用屏幕全尺寸而不是可用区域：面板贴屏幕底边并盖住 Dock。
         let frame = NSRect(x: screen.frame.minX, y: screen.frame.minY, width: screen.frame.width, height: panelHeight)
         tipsClosedForThisShow.removeAll()
@@ -2024,7 +2024,8 @@ final class PanelController: NSObject {
     func newTextItem() {
         // 锁定、还没解锁的 Pinboard 里新建，内容会进一块看不见的板，不允许。
         guard currentLockedBoard == nil else { NSSound.beep(); return }
-        let screen = panel.screen
+        // 面板开着就用面板那块屏；从菜单栏图标新建时面板收着，用鼠标所在屏（`panel.screen` 这时是空的，会落到主屏）。
+        let screen = isVisible ? panel.screen : WindowPlacement.pointerScreen
         let scope = scope
         hide { [weak self] in
             self?.editor.open(.newText, on: screen) { result in

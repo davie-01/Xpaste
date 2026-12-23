@@ -718,6 +718,7 @@ extension EditorController: NSTextViewDelegate {
 #if DEBUG
 extension EditorController {
     var debugWindowSize: NSSize? { window?.frame.size }
+    var debugWindowFrame: NSRect? { window?.frame }
     var debugTextView: NSTextView? { textView }
     /// 结束编辑；图片要等后台的旋转和编码写完再返回。
     func debugFinish(save: Bool) async {

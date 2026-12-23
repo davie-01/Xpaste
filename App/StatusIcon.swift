@@ -191,7 +191,7 @@ final class StatusHUD {
         // 只有带可点的那一行时才接收点击，平时点击穿过提示落到下面。
         window.ignoresMouseEvents = action == nil
 
-        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main ?? NSScreen.screens[0]
+        let screen = WindowPlacement.pointerScreen
         let bottom = max(screen.visibleFrame.minY, screen.frame.minY) + Self.bottomGap
         window.setFrameOrigin(NSPoint(x: (screen.frame.midX - Self.side / 2).rounded(), y: bottom.rounded()))
         WindowSharing.apply(to: window)
