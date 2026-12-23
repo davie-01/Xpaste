@@ -706,13 +706,15 @@ public final class HistoryStore: Sendable {
         drainPendingAssetDeletes()
     }
 
-    /// 固定只是给同一条记录设置归属，不复制；新固定的排在该 Pinboard 最后。
+    /// 固定只是给同一条记录设置归属，不复制；和历史一样，后进的排在该 Pinboard 最前。
+    /// 一次放进多条时整组排到最前，彼此按 `ids` 的先后。已经在这个 Pinboard 里的再固定一次也回到最前。
     public func pin(ids: [Int64], to listID: String, now: Date = Date()) throws {
         try db.write { db in try Self.pin(db, ids: ids, to: listID, now: now) }
     }
 
     private static func pin(_ db: Database, ids: [Int64], to listID: String, now: Date) throws {
-        var next = (try Int.fetchOne(db, sql: "SELECT MAX(displayOrder) FROM item WHERE listID = ?", arguments: [listID]) ?? -1) + 1
+        // 序号可以是负数；拖动排序时会从 0 重新编号。
+        var next = (try Int.fetchOne(db, sql: "SELECT MIN(displayOrder) FROM item WHERE listID = ?", arguments: [listID]) ?? 0) - ids.count
         for id in ids {
             try db.execute(sql: "UPDATE item SET listID = ?, displayOrder = ?, updatedAt = ? WHERE id = ?",
                            arguments: [listID, next, now, id])

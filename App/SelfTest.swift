@@ -1656,12 +1656,15 @@ enum SelfTest {
                 let inBoard = try await createText("板里新建的文本")
                 check("在 Pinboard 里新建文本项，重新显示的面板回到这个 Pinboard 并选中它", inBoard != nil && panel.debugScope == .pinboard(plusBoard.id)
                       && panel.debugVisibleIDs == [inBoard!] && panel.debugSelectedID == inBoard, "视图 \(panel.debugScope) 条目 \(panel.debugVisibleIDs)")
+                let second = try await createText("板里第二条新文本")
+                check("Pinboard 里后新建的排在最前", second != nil && panel.debugVisibleIDs == [second!, inBoard!] && panel.debugSelectedID == second,
+                      "条目 \(panel.debugVisibleIDs)")
                 await hideFully()
                 let afterHide = try await createText("收起后新建的文本")
                 let boardIDs = try store.clips(matching: ClipQuery(scope: .pinboard(plusBoard.id))).map(\.id)
-                check("在 Pinboard 里收起面板后新建文本项，只进历史", afterHide != nil && panel.debugScope == .history && boardIDs == [inBoard!],
+                check("在 Pinboard 里收起面板后新建文本项，只进历史", afterHide != nil && panel.debugScope == .history && boardIDs == [second!, inBoard!],
                       "视图 \(panel.debugScope) 板里 \(boardIDs)")
-                try store.removeFromHistory(ids: [inBoard, afterHide].compactMap { $0 })
+                try store.removeFromHistory(ids: [inBoard, second, afterHide].compactMap { $0 })
             }
             panel.debugSelect(scope: .history)
             await panel.debugSettle()
@@ -2154,6 +2157,7 @@ enum SelfTest {
             if let shots = ProcessInfo.processInfo.environment["XPASTE_SELFTEST_SHOTS"].map({ URL(fileURLWithPath: $0, isDirectory: true) }) {
                 stack.debugSnapshot(to: shots.appendingPathComponent("stack-undo.png"), appearance: NSAppearance(named: .darkAqua))
             }
+            check("Stack 关闭按钮在指针移入时变亮，移出后还原", closeButtonHoverWorks(stack))
             stack.undo()
             check("撤销全部粘贴，文本项回到原位", stack.debugTitles.count == 5 && stack.debugTitles.suffix(4) == ["改版 甲", "改版 乙", "改版 丙", "改版 丁"],
                   "\(stack.debugTitles)")
@@ -2519,6 +2523,19 @@ enum SelfTest {
         print(failures == 0 ? "SELFTEST OK" : "SELFTEST FAILED (\(failures))")
         try? FileManager.default.removeItem(at: directory)
         exit(failures == 0 ? 0 : 1)
+    }
+
+    /// 单独成一个函数：`run()` 是很长的异步函数，编译时每个 await 都要复制一遍整个函数体，往里加代码会明显拖慢编译。
+    private static func closeButtonHoverWorks(_ stack: StackController) -> Bool {
+        guard let button = stack.debugCloseButton else { return false }
+        button.debugHover(true)
+        let lit = button.hovering && button.contentTintColor == .labelColor
+        if let shots = ProcessInfo.processInfo.environment["XPASTE_SELFTEST_SHOTS"].map({ URL(fileURLWithPath: $0, isDirectory: true) }) {
+            stack.debugSnapshot(to: shots.appendingPathComponent("stack-close-hover-dark.png"), appearance: NSAppearance(named: .darkAqua))
+            stack.debugSnapshot(to: shots.appendingPathComponent("stack-close-hover-light.png"), appearance: NSAppearance(named: .aqua))
+        }
+        button.debugHover(false)
+        return lit && !button.hovering && button.contentTintColor == .secondaryLabelColor
     }
 
     private static func makeTextPNG(_ text: String) -> Data {

@@ -610,14 +610,28 @@ private let t0 = Date(timeIntervalSinceReferenceDate: 800_000_000)
         #expect(try temp.store.integrityReport().isClean)
     }
 
-    @Test func newPinsGoToTheEnd() throws {
+    @Test func newPinsGoToTheFront() throws {
         let temp = try TempStore()
         let board = try temp.store.createPinboard(name: "Work", colorHex: "#FFCC00")
         let a = try temp.store.record(text("a"), now: t0)
         let b = try temp.store.record(text("b"), now: t0 + 1)
+        let c = try temp.store.record(text("c"), now: t0 + 2)
+        let d = try temp.store.record(text("d"), now: t0 + 3)
+        func order() throws -> [String] { try temp.store.clips(matching: ClipQuery(scope: .pinboard(board.id))).map(\.previewText) }
+        // 按进入 Pinboard 的先后倒排，和条目在历史里的时间无关。
         try temp.store.pin(ids: [b.id], to: board.id)
         try temp.store.pin(ids: [a.id], to: board.id)
-        #expect(try temp.store.clips(matching: ClipQuery(scope: .pinboard(board.id))).map(\.previewText) == ["b", "a"])
+        #expect(try order() == ["a", "b"])
+        // 多选一起放进来：整组在最前，彼此先后不变。
+        try temp.store.pin(ids: [d.id, c.id], to: board.id)
+        #expect(try order() == ["d", "c", "a", "b"])
+        // 拖动排序之后再进来的仍在最前；只进 Pinboard 的新条目也一样。
+        try temp.store.movePinned(ids: [b.id], in: board.id, before: d.id)
+        try temp.store.createItem(text("e"), pinTo: board.id, now: t0 + 4)
+        #expect(try order() == ["e", "b", "d", "c", "a"])
+        // 已经在里面的再固定一次，回到最前。
+        try temp.store.pin(ids: [c.id], to: board.id)
+        #expect(try order() == ["c", "e", "b", "d", "a"])
     }
 }
 

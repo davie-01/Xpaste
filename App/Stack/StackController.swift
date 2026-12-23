@@ -51,6 +51,8 @@ final class StackController: NSObject {
     private let scrollView = NSScrollView()
     private let undoButton = StackButton()
     private let moreButton = StackButton()
+    /// 每次打开都新建，不会带着上次点它时的悬停状态。
+    private weak var closeButton: StackCloseButton?
     private var eventTap: CFMachPort?
     private var tapSource: CFRunLoopSource?
     private var pasteKeyCode: CGKeyCode = 9
@@ -456,7 +458,8 @@ final class StackController: NSObject {
         }
         headerButton(undoButton, symbol: "arrow.uturn.backward", label: String(localized: "撤销"), action: #selector(undoClicked))
         headerButton(moreButton, symbol: "ellipsis", label: String(localized: "更多"), action: #selector(moreClicked))
-        let close = StackButton()
+        let close = StackCloseButton()
+        closeButton = close
         headerButton(close, symbol: "xmark", label: String(localized: "关闭"), action: #selector(closeClicked))
 
         let buttons = NSStackView(views: [undoButton, moreButton, close])
@@ -638,6 +641,7 @@ extension StackController {
     var debugWindowHeight: CGFloat? { panel?.frame.height }
     var debugWindowFrame: NSRect? { panel?.frame }
     var debugIsReversed: Bool { queue.isReversed }
+    var debugCloseButton: StackCloseButton? { closeButton }
     var debugUndoVisible: Bool { !undoButton.isHidden }
     var debugRowTexts: [String] { listView.rows.map(\.text.string) }
     /// 各行右侧是不是铺满的缩略图。

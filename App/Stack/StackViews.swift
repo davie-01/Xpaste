@@ -929,3 +929,40 @@ final class StackNoticeView: NSView {
 class StackButton: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
+
+/// 标题栏右端的关闭按钮：指针移上去时垫一块淡淡的圆形底色（和面板页签选中时同一种），× 从灰变亮。
+@MainActor
+final class StackCloseButton: StackButton {
+    private(set) var hovering = false
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        // 窗口从不是 key 窗口，应用也多半不在前台，所以要 `.activeAlways`。
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) { setHovering(true) }
+    override func mouseExited(with event: NSEvent) { setHovering(false) }
+
+    private func setHovering(_ value: Bool) {
+        guard value != hovering else { return }
+        hovering = value
+        contentTintColor = value ? .labelColor : .secondaryLabelColor
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if hovering {
+            NSColor.labelColor.withAlphaComponent(0.12).setFill()
+            // 按钮的 bounds 比约束的 24 × 24 高一点（系统给按钮留的对齐边），取短边居中画才是正圆。
+            let side = min(bounds.width, bounds.height)
+            NSBezierPath(ovalIn: NSRect(x: bounds.midX - side / 2, y: bounds.midY - side / 2, width: side, height: side)).fill()
+        }
+        super.draw(dirtyRect)
+    }
+
+    #if DEBUG
+    func debugHover(_ value: Bool) { value ? mouseEntered(with: NSEvent()) : mouseExited(with: NSEvent()) }
+    #endif
+}
