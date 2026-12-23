@@ -668,7 +668,8 @@ final class PanelController: NSObject {
         applySelection(scroll: false)
     }
 
-    func show() {
+    /// 每次唤起都从“剪贴板”开始，不停在上次看的 Pinboard；只有在 Pinboard 里新建文本项后自动重开时指定回到那里。
+    func show(scope initialScope: ClipQuery.Scope = .history) {
         let signpost = Log.signposter.beginInterval("panel.show", id: Log.signposter.makeSignpostID())
         defer { Log.signposter.endInterval("panel.show", signpost) }
         let front = NSWorkspace.shared.frontmostApplication
@@ -689,6 +690,7 @@ final class PanelController: NSObject {
         toolbar.isSearching = false
         // 每次唤起都是普通列表：建议只属于点下软胶球的那一次，收起面板就结束（用户 2026-12-16 定，原版会保持建议模式）。
         refreshSuggestionButton()
+        scope = initialScope
         reloadPinboards()
         reload(selectFirst: true)
 
@@ -796,6 +798,8 @@ final class PanelController: NSObject {
         guard presentation == token, isHiding else { return }
         isHiding = false
         panel.orderOut(nil)
+        // 离开 Pinboard：收起后从菜单栏图标新建文本项时，不会固定到上次看的那个。
+        scope = .history
         // 隐藏后不保留列表数据，下次显示时重新查询；还没回来的查询结果作废。
         visibleClips = []
         windowStart = 0
@@ -2036,8 +2040,8 @@ final class PanelController: NSObject {
                     throw error
                 }
                 self.onContentEdited?(created)
-                // 原版创建后重新显示面板，新条目排在最前并被选中（M5 第 7 步实测）。
-                self.show()
+                // 原版创建后重新显示面板，新条目排在最前并被选中（M5 第 7 步实测）。在 Pinboard 里新建的回到那个 Pinboard。
+                self.show(scope: scope)
             }
         }
     }

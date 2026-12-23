@@ -433,6 +433,9 @@ enum SelfTest {
             panel.hide()
             panel.show()
             await panel.debugSettle()
+            check("在 Pinboard 里收起面板，重新打开回到剪贴板", panel.debugScope == .history && !panel.debugLockedViewVisible && panel.debugLoadedCount > 0)
+            panel.debugSelect(scope: .pinboard(lockBoard.id))
+            await panel.debugSettle()
             check("收起面板后重新上锁", panel.debugScope == .pinboard(lockBoard.id) && panel.debugLockedViewVisible && panel.debugUnlockedPinboards.isEmpty)
             fakeAuth.holds = true
             panel.debugSubmitPassword("自检密码")
@@ -1639,6 +1642,27 @@ enum SelfTest {
             check("取消不建 Pinboard；工具栏“+”新建的是空 Pinboard 并切过去",
                   afterCancel == boardsBefore + 1 && plusItems == 0 && plusBoard.map { panel.debugScope == .pinboard($0.id) } == true,
                   "取消后 \(afterCancel)（之前 \(boardsBefore)）加号条目 \(plusItems) 视图 \(panel.debugScope)")
+            // 在 Pinboard 里新建文本项：保存后自动重开的面板回到这个 Pinboard；收起后再新建（菜单栏图标的菜单）只进历史。
+            if let plusBoard {
+                func hideFully() async { await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in panel.hide { done.resume() } } }
+                func createText(_ text: String) async throws -> Int64? {
+                    panel.newTextItem()
+                    await panel.debugSettle()
+                    panel.debugEditor.debugTextView?.insertText(text, replacementRange: NSRange(location: 0, length: 0))
+                    await panel.debugEditor.debugFinish(save: true)
+                    await panel.debugSettle()
+                    return try store.clips(limit: 1).first { $0.previewText == text }?.id
+                }
+                let inBoard = try await createText("板里新建的文本")
+                check("在 Pinboard 里新建文本项，重新显示的面板回到这个 Pinboard 并选中它", inBoard != nil && panel.debugScope == .pinboard(plusBoard.id)
+                      && panel.debugVisibleIDs == [inBoard!] && panel.debugSelectedID == inBoard, "视图 \(panel.debugScope) 条目 \(panel.debugVisibleIDs)")
+                await hideFully()
+                let afterHide = try await createText("收起后新建的文本")
+                let boardIDs = try store.clips(matching: ClipQuery(scope: .pinboard(plusBoard.id))).map(\.id)
+                check("在 Pinboard 里收起面板后新建文本项，只进历史", afterHide != nil && panel.debugScope == .history && boardIDs == [inBoard!],
+                      "视图 \(panel.debugScope) 板里 \(boardIDs)")
+                try store.removeFromHistory(ids: [inBoard, afterHide].compactMap { $0 })
+            }
             panel.debugSelect(scope: .history)
             await panel.debugSettle()
             for extra in [menuBoard, plusBoard].compactMap({ $0 }) { try store.deletePinboard(id: extra.id) }
